@@ -1,0 +1,6 @@
+[submodule "submodules/HBM-Power"]
+	path = submodules/HBM-Power
+	url = https://github.com/CMU-SAFARI/HBM-Power.git
+[submodule "submodules/ramulator2"]
+	path = submodules/ramulator2
+	url = https://github.com/CMU-SAFARI/ramulator2.git
