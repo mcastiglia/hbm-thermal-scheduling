@@ -1,0 +1,33 @@
+# configs/config4_full_synergy.yaml — Full Synergy (Pillars 1 + 3 Combined) for HBM4
+name: "config4_full_synergy"
+description: "Combined Fine-Grained ACT_FG (Pillar 1) + Closed-Loop Thermal Scheduler with nREFI, CKE Gating, and TPAMAP Remapping (Pillar 3) on HBM4"
+
+dram:
+  standard: "HBM4"
+  org_preset: "HBM4_32Gb_8Hi"
+  timing_preset: "HBM4_8000Mbps"
+  fine_grained_act: true     # Enable ACT_FG (tFAW=22 CK, tRRDS=3 CK, E_ACT=0.40)
+
+simulation:
+  epoch_cycles: 50000        # cycles per thermal epoch
+  num_epochs: 100            # number of epochs
+  trace: "traces/stream.trace"
+  output_csv: "results/synergy_stream_results.csv"
+
+thermal:
+  num_dram_layers: 8
+  num_bgs: 4
+  r_th_layer: 0.5            # K/W
+  c_th_layer: 0.2            # J/K
+  r_th_sink: 0.5             # K/W
+  r_th_lat: 2.0              # K/W lateral resistance between bank groups
+  t_amb: 65.0                # Realistic accelerator interposer ambient (°C)
+  dt: 0.05                   # Thermal time step per epoch (50 ms)
+
+policy:
+  thermal_feedback: true     # Enable closed-loop writeback
+  trefi_scaling: true        # Enable 1x/2x/4x nREFI adjustment
+  cke_gating: true           # Enable aggressive CKE power-down gating
+  tpamap_remap: true         # Enable TPAMAP hot-bank remapping
+  threshold_warm_C: 70.0
+  threshold_hot_C: 80.0

@@ -1,0 +1,32 @@
+# configs/config3_pillar3_therm.yaml — Pillar 3 Thermal Scheduler for HBM4
+name: "config3_pillar3_therm"
+description: "Closed-loop thermal scheduler for HBM4 with dynamic nREFI scaling, CKE gating, and TPAMAP bank remapping"
+
+dram:
+  standard: "HBM4"
+  org_preset: "HBM4_32Gb_8Hi"
+  timing_preset: "HBM4_8000Mbps"
+
+simulation:
+  epoch_cycles: 50000        # cycles per thermal epoch
+  num_epochs: 100            # number of epochs
+  trace: "traces/stream.trace"
+  output_csv: "results/pillar3_stream_results.csv"
+
+thermal:
+  num_dram_layers: 8
+  num_bgs: 4
+  r_th_layer: 0.5            # K/W
+  c_th_layer: 0.2            # J/K
+  r_th_sink: 0.5             # K/W
+  r_th_lat: 2.0              # K/W lateral resistance between bank groups
+  t_amb: 65.0                # Realistic accelerator interposer ambient (°C)
+  dt: 0.05                   # Thermal time step per epoch (50 ms)
+
+policy:
+  thermal_feedback: true     # Enable closed-loop writeback
+  trefi_scaling: true        # Enable 1x/2x/4x nREFI adjustment
+  cke_gating: true           # Enable aggressive CKE power-down gating
+  tpamap_remap: true         # Enable TPAMAP hot-bank remapping
+  threshold_warm_C: 70.0
+  threshold_hot_C: 80.0

@@ -1,0 +1,32 @@
+# configs/config6_fb_synergy.yaml — Folded Banks (FB-HBM) + Closed-Loop Thermal Scheduler
+name: "config6_fb_synergy"
+description: "Folded Banks 3D-Stacked HBM (ISCA 2025) combined with Closed-Loop 3D Thermal Scheduler (TPAMAP Remapping + Thermal Refresh Scaling)"
+
+dram:
+  standard: "HBM4"
+  org_preset: "HBM4_32Gb_8Hi"
+  timing_preset: "HBM4_8000Mbps_folded_banks"
+  folded_banks: true         # Enable 3D subarray vertical folding + 64B MAT activation
+
+simulation:
+  epoch_cycles: 50000        # cycles per thermal epoch
+  num_epochs: 50             # 50 epochs for ablation comparison
+  trace: "traces/stream.trace"
+  output_csv: "results/config6_results.csv"
+
+thermal:
+  num_dram_layers: 8
+  num_bgs: 4
+  r_th_layer: 0.5            # K/W
+  c_th_layer: 0.2            # J/K
+  r_th_sink: 0.5             # K/W
+  r_th_lat: 2.0              # K/W
+  t_amb: 65.0                # Realistic accelerator interposer ambient (°C)
+  dt: 0.05                   # Thermal time step per epoch (50 ms)
+
+policy:
+  thermal_feedback: true     # Enable closed-loop writeback
+  trefi_scaling: true        # Enable per-layer refresh scaling
+  tpamap_remap: true         # Enable TPAMAP hot-bank remapping
+  threshold_warm_C: 70.0
+  threshold_hot_C: 80.0

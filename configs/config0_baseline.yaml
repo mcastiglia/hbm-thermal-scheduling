@@ -1,0 +1,22 @@
+# configs/config0_baseline.yaml — Stock HBM4 baseline (no thermal feedback)
+name: "config0_baseline"
+description: "Stock HBM4 (32Gb 8-Hi, 8000 Mbps) with uniform refresh, open-loop"
+
+dram:
+  standard: "HBM4"
+  org_preset: "HBM4_32Gb_8Hi"
+  timing_preset: "HBM4_8000Mbps"
+
+simulation:
+  epoch_cycles: 50000        # cycles per thermal epoch
+  num_epochs: 100            # number of epochs (default run)
+  trace: "traces/stream.trace"
+  output_csv: "results/baseline_stream_results.csv"
+
+thermal:
+  num_dram_layers: 8
+  r_th_layer: 0.5            # K/W between adjacent DRAM layers
+  c_th_layer: 0.2            # J/K per DRAM layer
+  r_th_sink: 0.5             # K/W from top layer to heatsink
+  t_amb: 65.0                # Realistic accelerator interposer ambient (°C)
+  dt: 0.05                   # Thermal time step per epoch (50 ms)
