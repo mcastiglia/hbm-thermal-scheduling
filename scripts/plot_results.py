@@ -213,7 +213,7 @@ def generate_fig1_power_breakdown(data: Dict, out_svg: str = None) -> str:
         "config6_fb_synergy",
     ]
 
-    width, height = 1040, 500
+    width, height = 1540, 500
     colors = {
         "act": "#e11d48",   # Crimson / Red
         "rd": "#2563eb",    # Royal Blue
@@ -242,6 +242,13 @@ def generate_fig1_power_breakdown(data: Dict, out_svg: str = None) -> str:
             "subtitle": "High Read Bandwidth (95% RD commands) — Demonstrates Preserved High Throughput",
             "x_offset": 560,
             "callout": "HIGH BANDWIDTH PRESERVED",
+        },
+        {
+            "trace": "llm_kvcache.trace",
+            "title": "Panel C: LLM KV-Cache",
+            "subtitle": "Attention KV-Cache Memory Access Workload",
+            "x_offset": 1060,
+            "callout": "",
         },
     ]
 
@@ -394,7 +401,7 @@ def generate_fig2_tj_trajectory(data: Dict, out_svg: str = None, warm_threshold_
     """
     max_epoch_overall, total_epochs_overall = get_dataset_epoch_stats(data)
 
-    width, height = 1040, 500
+    width, height = 1540, 500
     styles = {
         "config0_baseline": ("#ef4444", "Standard HBM4", "2.5", "none"),
         "config1_pillar1_fg": ("#8b5cf6", "Fine-Grained ACT", "2.0", "4,3"),
@@ -421,6 +428,12 @@ def generate_fig2_tj_trajectory(data: Dict, out_svg: str = None, warm_threshold_
             "title": "Panel B: High Bandwidth Workload (STREAM)",
             "subtitle": f"Thermal Management Suppresses Hotspot Runaway Across {total_epochs_overall:,} Epochs",
             "x_offset": 560,
+        },
+        {
+            "trace": "llm_kvcache.trace",
+            "title": "Panel C: LLM KV-Cache Workload",
+            "subtitle": f"Thermal Behavior Across {total_epochs_overall:,} Epochs",
+            "x_offset": 1060,
         },
     ]
 
@@ -757,7 +770,7 @@ def generate_fig5_spatial_thermal_gradient(data: Dict, out_svg: str = None) -> s
     """
     max_ep, total_epochs = get_dataset_epoch_stats(data)
 
-    width, height = 1040, 520
+    width, height = 1540, 520
     svg = [
         f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg" style="background:#ffffff; font-family:system-ui,-apple-system,sans-serif;">',
         f'<text x="{width/2}" y="32" text-anchor="middle" font-size="20" font-weight="800" fill="#0f172a">Figure 5: 3D Vertical Stack Thermal Distribution Across DRAM Layers</text>',
@@ -767,6 +780,7 @@ def generate_fig5_spatial_thermal_gradient(data: Dict, out_svg: str = None) -> s
     traces = [
         ("gups.trace", "Panel A: Random Access (GUPS)", 60),
         ("stream.trace", "Panel B: Sequential Stream (STREAM)", 560),
+        ("llm_kvcache.trace", "Panel C: LLM KV-Cache", 1060),
     ]
 
     configs = [
