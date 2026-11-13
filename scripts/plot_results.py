@@ -28,12 +28,25 @@ import os
 import sys
 import csv
 import math
+import yaml
 from collections import defaultdict
 from typing import Dict, List, Tuple, Any
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS_DIR = os.path.join(PROJECT_ROOT, "results")
 DEFAULT_CSV = os.path.join(RESULTS_DIR, "ablation_results.csv")
+
+def get_warm_threshold(config_name="config4_full_synergy"):
+    config_path = os.path.join(
+        PROJECT_ROOT, "configs", f"{config_name}.yaml"
+    )
+
+    with open(config_path, "r") as f:
+        config = yaml.safe_load(f)
+
+    return float(
+        config["policy"]["threshold_warm_C"]
+    )
 
 # HBM4 Energy parameters (8000 Mbps, 0.500 ns clock)
 E_ACT_NOMINAL_PJ = 1450.0
@@ -374,7 +387,7 @@ def generate_fig1_power_breakdown(data: Dict, out_svg: str = None) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 # FIGURE 2: Transient Junction Temperature (Tj) Trajectory with Dynamic Scaling
 # ─────────────────────────────────────────────────────────────────────────────
-def generate_fig2_tj_trajectory(data: Dict, out_svg: str = None) -> str:
+def generate_fig2_tj_trajectory(data: Dict, out_svg: str = None, warm_threshold_C: float = 70.0,) -> str:
     """
     Generate transient temperature trajectories dynamically scaling to ANY number of epochs
     (e.g. 50, 500, 5000) and dynamically scaling the Y-axis.
@@ -435,11 +448,9 @@ def generate_fig2_tj_trajectory(data: Dict, out_svg: str = None) -> str:
 
         t_min = math.floor(min(panel_temps) - 1.0)
         t_max = math.ceil(max(panel_temps) + 1.5)
-        # Ensure 70°C line is always visible in the chart
-        if t_max < 72.0:
-            t_max = 72.0
-        if t_min > 64.0:
-            t_min = 64.0
+        # Keep the configured policy threshold visible.
+        t_max = max(t_max, math.ceil(warm_threshold_C + 2.0))
+        t_min = min(t_min, math.floor(warm_threshold_C - 6.0))
 
         x_max = max(1, max_ep_panel)
 
@@ -448,16 +459,42 @@ def generate_fig2_tj_trajectory(data: Dict, out_svg: str = None) -> str:
         svg.append(f'<text x="{px}" y="{py-20}" font-size="13" font-weight="700" fill="#1e293b">{panel["title"]}</text>')
         svg.append(f'<text x="{px}" y="{py-6}" font-size="10" fill="#64748b">{panel["subtitle"]}</text>')
 
-        # Thermal alert zone shading (>70°C)
-        if t_max >= 70.0 >= t_min:
-            y_70 = py + plot_h - ((70.0 - t_min) / (t_max - t_min)) * plot_h
-            alert_h = max(0.0, y_70 - py)
-            svg.append(f'<rect x="{px}" y="{py}" width="{plot_w}" height="{alert_h}" fill="#fef2f2" opacity="0.6"/>')
-            svg.append(f'<rect x="{px}" y="{y_70}" width="{plot_w}" height="{py+plot_h-y_70}" fill="#f0fdf4" opacity="0.4"/>')
+        # Show the configured thermal policy threshold.
+        if t_min <= warm_threshold_C <= t_max:
+            y_threshold = py + plot_h - (
+                (warm_threshold_C - t_min) / (t_max - t_min)
+            ) * plot_h
 
-            # 70°C threshold line
-            svg.append(f'<line x1="{px}" y1="{y_70}" x2="{px+plot_w}" y2="{y_70}" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="6,4"/>')
-            svg.append(f'<text x="{px+plot_w-6}" y="{y_70-6}" text-anchor="end" font-size="9.5" font-weight="700" fill="#d97706">70°C Critical Threshold (2x tREFI penalty)</text>')
+            alert_h = max(0.0, y_threshold - py)
+
+            svg.append(
+                f'<rect x="{px}" y="{py}" '
+                f'width="{plot_w}" height="{alert_h}" '
+                f'fill="#fef2f2" opacity="0.6"/>'
+            )
+
+            svg.append(
+                f'<rect x="{px}" y="{y_threshold}" '
+                f'width="{plot_w}" '
+                f'height="{py + plot_h - y_threshold}" '
+                f'fill="#f0fdf4" opacity="0.4"/>'
+            )
+
+            svg.append(
+                f'<line x1="{px}" y1="{y_threshold}" '
+                f'x2="{px + plot_w}" y2="{y_threshold}" '
+                f'stroke="#f59e0b" stroke-width="1.8" '
+                f'stroke-dasharray="6,4"/>'
+            )
+
+            svg.append(
+                f'<text x="{px + plot_w - 6}" '
+                f'y="{y_threshold - 6}" '
+                f'text-anchor="end" font-size="9.5" '
+                f'font-weight="700" fill="#d97706">'
+                f'{warm_threshold_C:g}°C Warm Policy Threshold'
+                f'</text>'
+            )
 
         # Y grid lines
         y_ticks = calculate_nice_ticks(t_min, t_max, target_ticks=7)
@@ -822,7 +859,7 @@ def generate_fig5_spatial_thermal_gradient(data: Dict, out_svg: str = None) -> s
 # ─────────────────────────────────────────────────────────────────────────────
 # EXECUTIVE HTML REPORT DASHBOARD (DYNAMIC EPOCHS, NO PILLAR NUMBERS)
 # ─────────────────────────────────────────────────────────────────────────────
-def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp_table: List[Dict], total_epochs: int, out_html: str):
+def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp_table: List[Dict], total_epochs: int, out_html: str, warm_threshold_C: float = 70.0):
     """Generate modern, interactive executive Tailwind CSS dashboard."""
     total_cycles_m = total_epochs * 50000 / 1e6
 
@@ -951,7 +988,7 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
           <h3 class="text-lg font-bold text-slate-900">2. Transient Junction Temperature (Tj) &amp; Threshold Avoidance</h3>
           <p class="text-xs text-slate-500 mt-0.5">Dynamic temperature tracking through {total_epochs:,} epochs ({total_cycles_m:.1f}M cycles) evaluated on the 3D RC thermal solver.</p>
         </div>
-        <span class="px-3 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-xs font-semibold">Critical Limit: 70°C</span>
+        <span class="px-3 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-xs font-semibold">Warm Policy Threshold: {warm_threshold_C:g}°C</span>
       </div>
       <div class="mt-6 flex justify-center overflow-x-auto">
         {svg2}
@@ -1082,7 +1119,9 @@ def main():
     s1 = generate_fig1_power_breakdown(data, fig1_path)
 
     print(f"Generating Figure 2: Tj Trajectory (Scaled to {total_epochs:,} Epochs)...")
-    s2 = generate_fig2_tj_trajectory(data, fig2_path)
+    warm_threshold_C = get_warm_threshold()
+
+    s2 = generate_fig2_tj_trajectory(data, fig2_path, warm_threshold_C=warm_threshold_C)
 
     print(f"Generating Figure 3: EDP Improvement Table & Bar Chart...")
     s3, edp_tbl = generate_fig3_edp_delta(data, fig3_path)
@@ -1094,7 +1133,7 @@ def main():
     s5 = generate_fig5_spatial_thermal_gradient(data, fig5_path)
 
     print(f"Generating Executive HTML Summary Report ({total_epochs:,} Epochs)...")
-    build_html_report(s1, s2, s3, s4, s5, edp_tbl, total_epochs, html_path)
+    build_html_report(s1, s2, s3, s4, s5, edp_tbl, total_epochs, html_path,  warm_threshold_C)
 
     print("\n" + "=" * 65)
     print(f"ALL 5 FIGURES & DASHBOARD DYNAMICALLY SCALED TO {total_epochs:,} EPOCHS!")
