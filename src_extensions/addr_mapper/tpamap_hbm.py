@@ -6,7 +6,7 @@ Implements dynamic hot-bank/hot-layer remapping (Pillar 3):
 - When a bank-group node exceeds a thermal threshold (or diverges from stack average),
   requests targeting that hot bank group are dynamically remapped to the coolest
   available bank group in a lower/cooler layer.
-- Guard condition: Target layer must be at least 5.0 °C cooler than source,
+- Guard condition: Target layer must be at least 3.0 °C cooler than source,
   and target temperature must remain under 75.0 °C to prevent cascading hotspot migration.
 
 EEL 6938 — HBM Thermal Scheduler
@@ -29,11 +29,15 @@ class ThermallyProtectedAddressMapper:
         num_bgs: int = 4,
         hotspot_threshold_C: float = 75.0,
         gradient_threshold_C: float = 3.0,
+        destination_max_C: float = 75.0,
+        min_cooling_delta_C: float = 3.0,
     ):
         self.num_layers = num_layers
         self.num_bgs = num_bgs
         self.hotspot_threshold_C = hotspot_threshold_C
         self.gradient_threshold_C = gradient_threshold_C
+        self.destination_max_C = destination_max_C
+        self.min_cooling_delta_C = min_cooling_delta_C
 
         # Remap table: (src_layer, src_bg) -> (dst_layer, dst_bg)
         self.remap_table: Dict[Tuple[int, int], Tuple[int, int]] = {}

@@ -20,42 +20,52 @@ from typing import List, Dict, Any, Tuple
 
 
 class ThermalRefreshPolicy:
-    """Calculates refresh rate multiplier and effective tREFI interval from temperature."""
+    """Determine refresh frequency from configurable temperature thresholds."""
 
-    NOMINAL_TREFI_CYCLES: int = 7800  # 3.9 µs @ 2.0 GHz clock (HBM4 default; 6240 @ 1.6 GHz for HBM3)
-    THRESHOLD_WARM_C: float = 70.0    # 2x refresh threshold
-    THRESHOLD_HOT_C: float = 80.0     # 4x refresh threshold
+    NOMINAL_TREFI_CYCLES = 7800
+    THRESHOLD_WARM_C = 70.0
+    THRESHOLD_HOT_C = 80.0
 
-    @classmethod
-    def get_multiplier(cls, temp_C: float) -> int:
-        """Return refresh frequency multiplier (1x, 2x, or 4x)."""
-        if temp_C >= cls.THRESHOLD_HOT_C:
+    def __init__(
+        self,
+        threshold_warm_C=70.0,
+        threshold_hot_C=80.0,
+    ):
+        if threshold_hot_C <= threshold_warm_C:
+            raise ValueError(
+                "Hot threshold must be greater than warm threshold"
+            )
+
+        self.threshold_warm_C = threshold_warm_C
+        self.threshold_hot_C = threshold_hot_C
+
+    def get_multiplier(self, temp_C):
+        if temp_C >= self.threshold_hot_C:
             return 4
-        elif temp_C >= cls.THRESHOLD_WARM_C:
+        elif temp_C >= self.threshold_warm_C:
             return 2
         return 1
 
-    @classmethod
-    def get_effective_trefi(cls, temp_C: float) -> int:
-        """Return effective tREFI interval in controller clock cycles."""
-        multiplier = cls.get_multiplier(temp_C)
-        return cls.NOMINAL_TREFI_CYCLES // multiplier
+    def get_effective_trefi(self, temp_C):
+        return self.NOMINAL_TREFI_CYCLES // self.get_multiplier(temp_C)
 
 
 class ThermalCKEGating:
-    """Manages clock-enable (CKE) power-down gating based on thermal conditions."""
+    """Choose an idle-cycle threshold based on temperature."""
 
-    @classmethod
-    def get_idle_threshold(cls, temp_C: float) -> int:
-        """
-        Return the number of idle cycles before asserting CKE power-down:
-        - Normal (<70 °C): 32 cycles
-        - Warm (70–80 °C): 8 cycles
-        - Hot (>=80 °C):   2 cycles (aggressive power-down)
-        """
-        if temp_C >= ThermalRefreshPolicy.THRESHOLD_HOT_C:
+    def __init__(self, refresh_policy=None):
+        self.refresh_policy = (
+            refresh_policy
+            if refresh_policy is not None
+            else ThermalRefreshPolicy()
+        )
+
+    def get_idle_threshold(self, temp_C):
+        multiplier = self.refresh_policy.get_multiplier(temp_C)
+
+        if multiplier == 4:
             return 2
-        elif temp_C >= ThermalRefreshPolicy.THRESHOLD_WARM_C:
+        elif multiplier == 2:
             return 8
         return 32
 
@@ -66,9 +76,14 @@ class ThermalAwareController:
     schedules per-layer refresh intervals, and manages CKE power-down gating.
     """
 
-    def __init__(self, num_layers: int = 8):
+    def __init__(self, num_layers: int = 8, threshold_warm_C: float = 70.0, threshold_hot_C: float = 80.0,):
         self.num_layers = num_layers
 
+        self.refresh_policy = ThermalRefreshPolicy(
+            threshold_warm_C=threshold_warm_C,
+            threshold_hot_C=threshold_hot_C,
+        )
+        self.cke_policy = ThermalCKEGating(self.refresh_policy)
         # Per-layer state
         self.temperatures: List[float] = [25.0] * num_layers
         self.refresh_multipliers: List[int] = [1] * num_layers
@@ -88,9 +103,9 @@ class ThermalAwareController:
         for l in range(min(self.num_layers, len(layer_temps))):
             t = float(layer_temps[l])
             self.temperatures[l] = t
-            mult = ThermalRefreshPolicy.get_multiplier(t)
+            mult = self.refresh_policy.get_multiplier(t)
             self.refresh_multipliers[l] = mult
-            self.effective_trefi[l] = ThermalRefreshPolicy.get_effective_trefi(t)
+            self.effective_trefi[l] = (self.refresh_policy.get_effective_trefi(t))
 
     def set_layer_trefi(self, layer_id: int, multiplier: int):
         """Manually override refresh multiplier for a specific layer."""

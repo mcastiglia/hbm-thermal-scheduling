@@ -30,3 +30,5 @@ policy:
   tpamap_remap: true         # Enable TPAMAP hot-bank remapping
   threshold_warm_C: 70.0
   threshold_hot_C: 80.0
+  remap_destination_max_C: 75.0
+  remap_min_cooling_delta_C: 3.0

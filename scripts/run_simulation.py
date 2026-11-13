@@ -416,12 +416,26 @@ def run_simulation(
     print("=" * 65)
 
     # 1. Initialize optional thermal controller & address mapper for closed loop
-    thermal_ctrl = ThermalAwareController(num_layers=8) if trefi_scaling_enabled else None
+    thermal_ctrl = (ThermalAwareController(
+            num_layers=8,
+            threshold_warm_C=policy_cfg.get("threshold_warm_C", 70.0),
+            threshold_hot_C=policy_cfg.get("threshold_hot_C", 80.0),
+        )
+        if trefi_scaling_enabled
+        else None
+    )
+
     addr_mapper = (
         ThermallyProtectedAddressMapper(
             num_layers=8,
             num_bgs=4,
             hotspot_threshold_C=policy_cfg.get("threshold_warm_C", 70.0),
+            destination_max_C=policy_cfg.get(
+                "remap_destination_max_C", 75.0
+            ),
+            min_cooling_delta_C=policy_cfg.get(
+                "remap_min_cooling_delta_C", 3.0
+            ),
         )
         if tpamap_enabled
         else None
@@ -493,9 +507,7 @@ def run_simulation(
         if thermal_feedback_enabled:
             # Adjust per-layer refresh rate (nREFI scaling)
             if thermal_ctrl is not None:
-                for layer_id, T in enumerate(layer_max_temps):
-                    mult = ThermalRefreshPolicy.get_multiplier(T)
-                    thermal_ctrl.set_layer_trefi(layer_id, mult)
+                thermal_ctrl.update_temperatures(layer_max_temps)
 
             # Update TPAMAP hot-bank address remapping table
             if addr_mapper is not None:
