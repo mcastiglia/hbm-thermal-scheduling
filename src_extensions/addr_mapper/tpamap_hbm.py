@@ -48,10 +48,16 @@ class ThermallyProtectedAddressMapper:
 
     def update_remap_table(self, dram_mesh_temps: np.ndarray):
         """
-        Evaluate 3D temperature mesh (8 layers x 4 bank groups) and establish
-        remapping paths from hot bank groups to cooler targets.
+        Build temperature-aware remapping rules.
+
+        A destination must:
+        - Not be a hot source
+        - Not already be used as a remapping destination
+        - Be cooler by the configured minimum delta
+        - Be below the configured destination temperature limit
         """
         mesh = np.asarray(dram_mesh_temps, dtype=np.float64)
+
         if mesh.shape != (self.num_layers, self.num_bgs):
             raise ValueError(
                 f"Expected mesh shape ({self.num_layers}, {self.num_bgs}), got {mesh.shape}"
@@ -60,29 +66,62 @@ class ThermallyProtectedAddressMapper:
         mean_temp = float(np.mean(mesh))
         self.remap_table.clear()
 
-        # Find candidate cool targets (sorted by coolest first)
-        flat_indices = np.argsort(mesh, axis=None)
-        cool_targets = []
-        for idx in flat_indices:
-            l, bg = np.unravel_index(idx, mesh.shape)
-            cool_targets.append((int(l), int(bg), float(mesh[l, bg])))
+        # Identify every hot source before choosing destinations.
+        hot_sources = []
 
-        # Find hot sources requiring remapping
-        target_idx = 0
-        for l in range(self.num_layers):
+        for layer in range(self.num_layers):
             for bg in range(self.num_bgs):
-                node_temp = float(mesh[l, bg])
+                temp = float(mesh[layer, bg])
+
                 is_hot = (
-                    node_temp >= self.hotspot_threshold_C
-                    or (node_temp - mean_temp) >= self.gradient_threshold_C
+                    temp >= self.hotspot_threshold_C
+                    or (temp - mean_temp) >= self.gradient_threshold_C
                 )
 
-                if is_hot and target_idx < len(cool_targets):
-                    dst_l, dst_bg, dst_temp = cool_targets[target_idx]
-                    # Guard: Target must be cooler by at least 3 °C and < 75 °C
-                    if (node_temp - dst_temp) >= 3.0 and dst_temp < 75.0:
-                        self.remap_table[(l, bg)] = (dst_l, dst_bg)
-                        target_idx += 1
+                if is_hot:
+                    hot_sources.append((layer, bg, temp))
+
+        hot_source_keys = {
+            (layer, bg) for layer, bg, _ in hot_sources
+        }
+
+        # Choose the hottest source first.
+        hot_sources.sort(key=lambda item: item[2], reverse=True)
+
+        # Find cooler destinations that are not themselves hot.
+        cool_targets = []
+
+        for layer in range(self.num_layers):
+            for bg in range(self.num_bgs):
+                key = (layer, bg)
+                temp = float(mesh[layer, bg])
+
+                if (
+                    key not in hot_source_keys
+                    and temp < self.destination_max_C
+                ):
+                    cool_targets.append((layer, bg, temp))
+
+        # Prioritize the coolest eligible destinations.
+        cool_targets.sort(key=lambda item: item[2])
+
+        used_destinations = set()
+
+        for src_layer, src_bg, src_temp in hot_sources:
+            for dst_layer, dst_bg, dst_temp in cool_targets:
+                destination = (dst_layer, dst_bg)
+
+                if destination in used_destinations:
+                    continue
+
+                cooling_delta = src_temp - dst_temp
+
+                if cooling_delta < self.min_cooling_delta_C:
+                    continue
+
+                self.remap_table[(src_layer, src_bg)] = destination
+                used_destinations.add(destination)
+                break
 
         self.active_remaps_count = len(self.remap_table)
 
@@ -97,6 +136,34 @@ class ThermallyProtectedAddressMapper:
             return self.remap_table[key]
         return layer, bg
 
+    def get_remap_statistics(self) -> dict:
+        """
+        Return diagnostic information about active remapping rules.
+        Does not modify the remapping behavior.
+        """
+        destination_sources = {}
+
+        for src, dst in self.remap_table.items():
+            destination_sources.setdefault(dst, []).append(src)
+
+        return {
+            "active_rules": len(self.remap_table),
+            "unique_destinations": len(destination_sources),
+            "destination_collisions": sum(
+                max(0, len(sources) - 1)
+                for sources in destination_sources.values()
+            ),
+            "self_mappings": sum(
+                1 for src, dst in self.remap_table.items()
+                if src == dst
+            ),
+            "mapping_into_source": sum(
+                1 for dst in self.remap_table.values()
+                if dst in self.remap_table
+            ),
+            "mapping_table": dict(self.remap_table),
+        }
+    
     def clear(self):
         """Clear all active remap rules."""
         self.remap_table.clear()

@@ -483,6 +483,7 @@ def run_simulation(
             "num_rd",
             "num_wr",
             "num_ref",
+            "remapped_accesses",
         ]
     )
 
@@ -492,8 +493,22 @@ def run_simulation(
     print("\nRunning simulation epochs...")
     # ── Closed-Loop / Open-Loop Epoch Execution Loop ─────────────────
     for epoch in range(num_epochs):
+        remaps_before = (
+            addr_mapper.total_remapped_accesses
+            if addr_mapper is not None
+            else 0
+        )
+
         # 1. Run simulation for the epoch duration
         sim.run_cycles(epoch_cycles)
+
+        remaps_after = (
+            addr_mapper.total_remapped_accesses
+            if addr_mapper is not None
+            else 0
+        )
+
+        epoch_remapped_accesses = remaps_after - remaps_before
 
         # 2. Extract per-layer power from Ayna (based on active cycle duration)
         power_per_layer = ayna.get_layer_power(epoch_cycles=epoch_cycles)
@@ -512,7 +527,17 @@ def run_simulation(
             # Update TPAMAP hot-bank address remapping table
             if addr_mapper is not None:
                 addr_mapper.update_remap_table(mesh_temps)
+                stats = addr_mapper.get_remap_statistics()
 
+                print(
+                    f"  [TPAMAP epoch {epoch}] "
+                    f"rules={stats['active_rules']} "
+                    f"unique_dst={stats['unique_destinations']} "
+                    f"collisions={stats['destination_collisions']} "
+                    f"self_maps={stats['self_mappings']} "
+                    f"into_sources={stats['mapping_into_source']}"
+                )
+                
         # 5. Record telemetry to CSV
         for layer_id in range(sim.num_layers):
             csv_writer.writerow(
@@ -527,6 +552,7 @@ def run_simulation(
                     sim.epoch_rd[layer_id],
                     sim.epoch_wr[layer_id],
                     sim.epoch_ref[layer_id],
+                    epoch_remapped_accesses,
                 ]
             )
 
