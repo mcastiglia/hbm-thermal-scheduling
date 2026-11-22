@@ -102,6 +102,8 @@ if [ ! -x build/venv/bin/python ]; then
     "$python_bin" -m venv build/venv
 fi
 venv_python="$root/build/venv/bin/python"
+# Keep NumPy imports and validation within login-node thread limits.
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
 if ! "$venv_python" -c 'import numpy, yaml' >/dev/null 2>&1; then
     "$venv_python" -m pip install numpy PyYAML
 fi
