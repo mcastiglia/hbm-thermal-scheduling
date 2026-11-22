@@ -4,11 +4,35 @@ set -eu
 
 cd "$(dirname "$0")/.."
 root=$(pwd -P)
-python_bin=${PYTHON:-python3}
 jobs=${BUILD_JOBS:-${SLURM_CPUS_PER_TASK:-4}}
 cmake_bin=${CMAKE:-cmake}
 
-for tool in git tar "${CXX:-c++}" "$cmake_bin" "$python_bin"; do
+supports_python() {
+    command -v "$1" >/dev/null 2>&1 &&
+        "$1" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1
+}
+
+python_bin=${PYTHON:-}
+if [ -n "$python_bin" ]; then
+    if ! supports_python "$python_bin"; then
+        printf 'PYTHON=%s must point to Python 3.11 or newer.\n' "$python_bin" >&2
+        exit 1
+    fi
+else
+    for candidate in python3 python3.15 python3.14 python3.13 python3.12 python3.11; do
+        if supports_python "$candidate"; then
+            python_bin=$candidate
+            break
+        fi
+    done
+    if [ -z "$python_bin" ]; then
+        printf 'Python 3.11 or newer is required. Load it or set PYTHON to its executable.\n' >&2
+        exit 1
+    fi
+fi
+printf 'Using %s (%s)\n' "$python_bin" "$("$python_bin" --version)"
+
+for tool in git tar "${CXX:-c++}" "$cmake_bin"; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf 'Required tool not found: %s. Load it on this node and rerun setup.\n' "$tool" >&2
         exit 1
@@ -20,11 +44,6 @@ case "$jobs" in
         exit 2
         ;;
 esac
-"$python_bin" -c '
-import sys
-if sys.version_info < (3, 11):
-    sys.exit("Python 3.11 or newer is required")
-'
 "$cmake_bin" --version | "$python_bin" -c '
 import re, sys
 version = re.search(r"cmake version (\d+)\.(\d+)", sys.stdin.read())
