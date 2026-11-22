@@ -21,11 +21,11 @@ seed=${TRACE_SEED:-1}
 export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
 
 trace_count=100000
-sustained_epochs=250
+sustained_epochs=2000
 sustained_ticks=400000
 fixed_requests=50000
-fixed_epochs=100
-fixed_ticks=100000
+fixed_epochs=500
+fixed_ticks=250000
 case "${1:-}" in
     '') ;;
     --smoke)
