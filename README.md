@@ -16,7 +16,7 @@ sbatch scripts/run_thermal_study.slurm
 
 Setup initializes the pinned submodules, installs NumPy and PyYAML in `build/venv`, builds Ramulator from a project-owned source copy, and builds the epoch driver and standalone HBM-Power runner. It then checks the live simulator against standalone HBM-Power. The batch files automatically use `build/venv/bin/python` when available, and the thermal-study preset generates its own traces. For interactive commands, activate the environment with `. build/venv/bin/activate`.
 
-Setup checks versioned Python executables if `python3` is too old. Set `BUILD_JOBS` to control build parallelism or use `PYTHON=python3.12 sh scripts/setup_slurm.sh` to select an interpreter explicitly. Keep the compiler modules available to the job if their runtime libraries are needed on compute nodes.
+Setup checks versioned Python executables if `python3` is too old and tests the compiler for the C++20 features Ramulator uses. If your cluster defaults to an older GCC, use `module avail gcc` to find a recent version, load it, and run `CC=gcc CXX=g++ PYTHON=python3.12 sh scripts/setup_slurm.sh`. Setup keeps separate build directories for different compilers. Set `BUILD_JOBS` to control parallelism and keep the compiler module loaded when submitting jobs that need its runtime libraries.
 
 ## Run the experiments
 
