@@ -28,6 +28,8 @@ import argparse
 import time
 import csv
 import multiprocessing as mp
+from contextlib import nullcontext
+from tempfile import TemporaryDirectory
 from typing import List, Dict, Tuple, Optional, Any
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -90,8 +92,6 @@ def run_full_ablation(
         output_csv = os.path.join(PROJECT_ROOT, output_csv)
 
     os.makedirs(os.path.dirname(output_csv), exist_ok=True)
-    temp_files: List[str] = []
-
     active_configs = [c for c in CONFIGS if config_filter is None or c[0] in config_filter]
     total_runs = len(active_configs) * len(TRACES)
     actual_jobs = min(jobs, total_runs)
@@ -108,71 +108,58 @@ def run_full_ablation(
     print(f"  Output CSV:   {output_csv} ({'APPEND' if append else 'OVERWRITE'})")
     print("=" * 70)
 
-    tasks: List[Dict[str, Any]] = []
-    for cfg_name, cfg_path in active_configs:
-        for trace_name, trace_path in TRACES:
-            run_out_csv = os.path.join(
-                PROJECT_ROOT, "results", f"tmp_{cfg_name}_{trace_name}.csv"
-            )
-            temp_files.append(run_out_csv)
-            tasks.append({
-                "cfg_name": cfg_name,
-                "cfg_path": cfg_path,
-                "trace_name": trace_name,
-                "trace_path": trace_path,
-                "epochs": epochs,
-                "epoch_cycles": epoch_cycles,
-                "out_csv": run_out_csv,
-            })
-
     t0_all = time.time()
+    with TemporaryDirectory(prefix="hbm-ablation-") as temp_dir:
+        tasks: List[Dict[str, Any]] = []
+        for cfg_name, cfg_path in active_configs:
+            for trace_name, trace_path in TRACES:
+                tasks.append({
+                    "cfg_name": cfg_name,
+                    "cfg_path": cfg_path,
+                    "trace_name": trace_name,
+                    "trace_path": trace_path,
+                    "epochs": epochs,
+                    "epoch_cycles": epoch_cycles,
+                    "out_csv": os.path.join(temp_dir, f"{cfg_name}_{trace_name}.csv"),
+                })
 
-    if actual_jobs > 1:
-        print(f"\nLaunching {total_runs} simulation tasks across {actual_jobs} worker processes...")
-        ctx = mp.get_context("fork")
-        with ctx.Pool(processes=actual_jobs) as pool:
-            completed_count = 0
-            for name, ok, elapsed, res in pool.imap_unordered(_simulation_worker, tasks):
-                completed_count += 1
+        if actual_jobs > 1:
+            print(f"\nLaunching {total_runs} simulation tasks across {actual_jobs} worker processes...")
+            pool_context = mp.get_context("fork").Pool(processes=actual_jobs)
+        else:
+            pool_context = nullcontext()
+
+        failed_runs = 0
+        with pool_context as pool:
+            outcomes = pool.imap_unordered(_simulation_worker, tasks) if pool else map(_simulation_worker, tasks)
+            for completed_count, (name, ok, elapsed, res) in enumerate(outcomes, 1):
                 if ok:
                     print(f"  [{completed_count:2d}/{total_runs}] ✓ Completed {name} in {elapsed:.1f} s")
                 else:
                     print(f"  [{completed_count:2d}/{total_runs}] ✗ FAILED {name}: {res}")
-    else:
-        # Serial fallback
-        for idx, task in enumerate(tasks, 1):
-            print(f"\n[{idx}/{total_runs}] Running {task['cfg_name']} on {task['trace_name']} ...")
-            _simulation_worker(task)
+                    failed_runs += 1
 
-    # Consolidate individual CSV runs into master ablation_results.csv
-    print("\nConsolidating results into master ablation CSV...")
-    file_exists = os.path.exists(output_csv) and append
-    mode = "a" if append else "w"
-    header_written = file_exists
-    total_records = 0
+        if failed_runs:
+            raise RuntimeError(f"{failed_runs} of {total_runs} ablation simulations failed")
 
-    with open(output_csv, mode, newline="") as master_f:
-        master_writer = csv.writer(master_f)
+        print("\nConsolidating results into master ablation CSV...")
+        mode = "a" if append else "w"
+        header_written = append and os.path.exists(output_csv)
+        total_records = 0
 
-        for tmp_file in temp_files:
-            if not os.path.exists(tmp_file):
-                continue
-            with open(tmp_file, "r") as tf:
-                reader = csv.reader(tf)
-                header = next(reader, None)
-                if not header_written and header:
-                    master_writer.writerow(header)
-                    header_written = True
+        with open(output_csv, mode, newline="") as master_f:
+            master_writer = csv.writer(master_f)
+            for task in tasks:
+                with open(task["out_csv"], newline="") as tf:
+                    reader = csv.reader(tf)
+                    header = next(reader)
+                    if not header_written:
+                        master_writer.writerow(header)
+                        header_written = True
 
-                for row in reader:
-                    master_writer.writerow(row)
-                    total_records += 1
-
-            # Clean up temporary individual CSV
-            try:
-                os.remove(tmp_file)
-            except OSError:
-                pass
+                    for row in reader:
+                        master_writer.writerow(row)
+                        total_records += 1
 
     total_time = time.time() - t0_all
     print("=" * 70)
@@ -222,6 +209,10 @@ def main():
         help=f"Number of parallel worker processes to use (default: {default_jobs} on this system)",
     )
     args = parser.parse_args()
+    if args.configs:
+        unknown_configs = set(args.configs) - {name for name, _ in CONFIGS}
+        if unknown_configs:
+            parser.error(f"unknown configs: {', '.join(sorted(unknown_configs))}")
 
     run_full_ablation(
         epochs=args.epochs,
