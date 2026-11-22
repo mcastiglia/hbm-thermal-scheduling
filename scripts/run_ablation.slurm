@@ -17,7 +17,10 @@ if [[ ! -f scripts/run_ablation.py ]]; then
     exit 1
 fi
 
-python_bin=${PYTHON:-python3}
+python_bin=${PYTHON:-build/venv/bin/python}
+if [[ -z ${PYTHON:-} && ! -x $python_bin ]]; then
+    python_bin=python3
+fi
 workers=${SLURM_CPUS_PER_TASK:-1}
 output="results/ablation_results_${SLURM_JOB_ID:?}.csv"
 

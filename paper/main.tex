@@ -1,0 +1,72 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{url}
+\title{Evaluating Fine-Grained Activation, Folded Banks, and Thermal-Aware Scheduling in HBM4}
+\author{
+\IEEEauthorblockN{Michael Castiglia}
+\IEEEauthorblockA{Department of Electrical and Computer Engineering\\
+University of Central Florida\\
+Orlando, FL, USA}
+\and
+\IEEEauthorblockN{Gabriel Martin}
+\IEEEauthorblockA{Department of Electrical and Computer Engineering\\
+University of Central Florida\\
+Orlando, FL, USA}
+}
+\begin{document}
+\maketitle
+\begin{abstract}
+High Bandwidth Memory (HBM) delivers high throughput through vertically stacked DRAM dies, but concentrated activation and data-movement power complicate thermal management. This work develops a trace-driven framework for studying the interactions among fine-grained row activation, three-dimensional folded banks, and temperature-aware HBM4 scheduling. The framework couples a Ramulator-based command simulator to a compact resistive--capacitive (RC) thermal network and feeds predicted temperatures back to refresh, clock-enable, and address-remapping policies. We describe the design and a controlled ablation methodology across random-access, streaming, and language-model key--value-cache workloads. Quantitative results and performance conclusions are intentionally deferred pending validation of the simulator's power accounting, time scaling, and completion metrics.
+\end{abstract}
+\begin{IEEEkeywords}
+HBM4, 3D-stacked DRAM, thermal-aware scheduling, fine-grained activation, folded banks, memory simulation.
+\end{IEEEkeywords}
+
+\section{Introduction}
+High Bandwidth Memory (HBM) increases memory bandwidth by placing multiple DRAM dies in a three-dimensional stack near an accelerator. This shortens the external interface but also concentrates memory-array, internal interconnect, and interface activity within a compact package. Heat generated in one region can influence neighboring dies and banks, so a memory controller designed for uniform operating conditions may miss opportunities to reduce local hotspots. Compact transient thermal models such as 3D-ICE demonstrate the value of spatially resolved temperature estimation for stacked integrated circuits~\cite{three_d_ice}.
+
+Two architectural approaches target wasted DRAM activity. Fine-grained activation reduces the amount of a row activated for a small request; prior studies show that activation granularity and internal data movement strongly affect energy in bandwidth-oriented systems~\cite{chatterjee2017,oconnor2017}. More recently, Folded Banks (FB-HBM) proposed redistributing bank subarrays across stacked dies to improve fine-grained random-access bandwidth~\cite{adhinarayanan2025}. Meanwhile, empirical HBM2 measurements demonstrate that power varies with access type, location, and data-bus switching, underscoring the limitations of a purely command-count-based power model~\cite{olgun2026}.
+
+\textbf{Research question:} How do fine-grained activation and folded-bank organization interact with temperature-aware scheduling, and how do those interactions vary by workload? We investigate this question using a common trace-driven HBM4-oriented simulation framework. Our contribution is an integrated \emph{evaluation methodology} rather than a fabricated HBM4 chip or a claim of experimentally measured silicon power.
+
+\section{Background and Related Work}
+\subsection{Fine-Grained Activation and Folded Banks}
+Conventional DRAM activation opens more cells than many individual memory requests consume. Chatterjee \emph{et al.} proposed reducing activation granularity through subchannels and mitigating additional data-switching costs through reordering~\cite{chatterjee2017}. O'Connor \emph{et al.} developed Fine-Grained DRAM (FGDRAM) for high-bandwidth systems, demonstrating the potential benefits of smaller effective activation regions~\cite{oconnor2017}. FB-HBM explores a distinct three-dimensional bank organization that relocates and redistributes subarrays to improve fine-grained random-access behavior~\cite{adhinarayanan2025}. These are related but not identical mechanisms; evaluating both avoids assuming that a lower per-activation energy automatically translates to lower total stack temperature.
+
+\subsection{Power and Thermal Modeling}
+HBM power includes background activity, activation/precharge, reads/writes, refresh, and internal data movement. Olgun \emph{et al.} characterized 36 HBM2 chips and introduced the Ayna power model, showing that structural variation and data patterns can materially change power~\cite{olgun2026}. Their findings motivate more accurate future calibration, but HBM2 measurements must not be presented as direct validation of our modeled HBM4 power. Thermal behavior is modeled separately: an RC network describes how dissipated power changes the temperature of coupled stack regions, following the compact-modeling approach exemplified by 3D-ICE~\cite{three_d_ice}.
+
+\section{Architecture and Methodology}
+\subsection{Simulation Framework}
+Our prototype uses the extensible Ramulator 2.1 ecosystem for DRAM timing and command issue~\cite{ramulator21}. Python orchestration processes memory-request traces, collects command activity for each simulated epoch, estimates per-layer power, and advances a compact RC thermal model spanning eight DRAM layers and four bank-group regions per layer. The modeled thermal state is fed back into the controller before the next epoch. Our implementation is an architectural abstraction: it does not reproduce the transistor-level circuitry of HBM4 or FB-HBM.
+
+For a thermal node $i$, the simplified governing relation is
+\begin{equation}
+ C_i\frac{dT_i}{dt}=P_i-\sum_j G_{ij}(T_i-T_j)-G_{i,a}(T_i-T_a),
+ \label{eq:rc}
+\end{equation}
+where $C_i$ is thermal capacitance, $P_i$ is injected power, $G_{ij}$ is the conductance to a neighboring node, and $T_a$ is the boundary ambient temperature. This equation motivates a temperature-aware policy loop; calibrated thermal parameters and physical epoch duration remain validation requirements.
+
+\subsection{Evaluated Mechanisms}
+\textbf{Fine-grained ACT:} An alternative activation-energy parameter approximates the reduced row-activation work associated with smaller accessed regions. \textbf{Folded Banks:} A separate architectural configuration approximates folded-bank activation costs and organization; this is a model of the published concept, not a full physical implementation~\cite{adhinarayanan2025}. \textbf{Thermal controller:} A warm/hot policy adjusts modeled refresh intervals and idle clock-enable gating based on layer temperatures. A thermally protected address mapper (TPAMAP) identifies hot bank-group regions and redirects modeled request addresses toward cooler eligible regions. Its destination policy excludes hot remapping sources and duplicate targets. The current abstraction does not yet account for physical data migration or verify that remapped addresses preserve data semantics.
+
+\subsection{Experimental Design}
+We evaluate the baseline, fine-grained ACT, thermal-only, fine-grained ACT plus thermal control, folded banks, and folded banks plus thermal control. Three synthetic traces exercise distinct access patterns: GUPS-style irregular accesses, STREAM-style sequential bandwidth, and LLM key--value-cache accesses. Each configuration is run with matched trace and epoch settings. The intended comparisons isolate the incremental effect of thermal control (baseline versus thermal-only; fine-grained ACT versus fine-grained ACT plus thermal; folded banks versus folded banks plus thermal) and the role of architecture across workloads.
+
+The planned observables are per-epoch average stack power, peak temperature, activation/read/write/refresh activity, remapping frequency, and, after instrumentation, completed-request throughput and latency. Command issue rate is retained as a debugging metric, \emph{not} equated with completed-work performance. Energy--delay product will only be reported once comparable completion times and energy accounting are available.
+
+\section{Results and Discussion}
+% RESULTS INTENTIONALLY LEFT BLANK.
+% Insert a final results table, figure, and validated discussion here.
+% This reserved space can be deleted once actual findings are ready.
+\vspace{8.3cm}
+
+\clearpage
+\section{Limitations and Conclusion}
+This framework provides a controlled way to examine interactions between HBM4-oriented bank organizations and feedback-driven thermal policies. Before drawing quantitative efficiency conclusions, four issues must be resolved: consistent folded-bank/base-die power accounting; alignment between DRAM cycles and RC-solver time steps; integration of modeled thermal refresh with actual scheduled DRAM operations; and request completion, latency, and remapping-data correctness. In addition, Ayna is empirically grounded in HBM2 and requires careful adaptation before serving as an HBM4 validation reference~\cite{olgun2026}. The completed study will characterize where thermal control helps and where added architectural or scheduling overhead changes the outcome rather than presupposing that every optimization is additive.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}

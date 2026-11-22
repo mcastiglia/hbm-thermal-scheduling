@@ -1,145 +1,54 @@
-Building your graduate memory architecture project on **Ramulator 2.1** (`CMU-SAFARI/ramulator2`) with its built-in **Ayna power model** (`CMU-SAFARI/HBM-Power`) provides a modern, cycle-accurate foundation. Ramulator 2.1 natively supports HBM2, HBM3, and HBM4 (including parallel row/column command issue over separate command buses), composable C++20 lambda filtering predicates in the memory controller, and a two-way Python/C++ code generation framework that eliminates manual C++ boilerplate when authoring new DRAM commands or timing constraints. Critically, **Ayna ships as a first-class controller plugin inside Ramulator 2.1**, providing per-layer, per-bank-group power directly from internal command lifecycle hooks — capturing `BGBUS`, `TSV`, and `DQ` bit-toggling power from empirical characterization of 36 real HBM2 stacks with no external file I/O.
+# HBM thermal scheduler system architecture
 
-Below is the complete software architecture, directory structure, and implementation plan to execute this project within a single semester.
+The system evaluates how a temperature-aware demand scheduler interacts with activation energy, DRAM timing, and physical heat placement in HBM. Ramulator 2.1 and HBM-Power provide command timing and energy. Project-owned code supplies finite trace replay, epoch-to-epoch feedback, and a thermal mesh.
 
----
+## Simulation dataflow
 
-### 1. Overall System Architecture & Closed-Loop Dataflow
-
-The system is orchestrated entirely from a single **Python epoch loop** using Ramulator 2.1's `sim.run_cycles(N)` / `sim.stats` API. Because Ayna is a registered controller plugin, power is computed internally on every issued DRAM command — there is no inter-process communication, no intermediate CSV files, and no separate bridge process.
-
-The simulation advances in epochs of $N = 1\text{ ms}$ (1,000,000 cycles at 1 GHz). At each epoch boundary, Python:
-
-1. Calls `ayna.get_layer_power()` — returns per-layer $P_{\text{layer}}(t)$ already accumulated by Ayna's `on_issue()` hook inside the controller.
-2. Steps the **Compact 3D-RC Thermal Solver** (`rc_stack_solver.py`) using the backward-Euler method to produce the updated temperature vector $T_{\text{layer}}(t + \Delta t)$.
-3. Writes the new thermal decisions — adjusted `nREFI`, `CKE` gating threshold — back into the live controller object in the same Python process.
-4. Resets Ayna's epoch accumulators and repeats.
-
-**Component Descriptions:**
-
-* **Frontend & Trace-Driven Input:** Ramulator 2.1's trace frontend reads memory request traces for STREAM (bandwidth-bound), GUPS (latency-bound, irregular access), and an LLM KV-cache workload (write-heavy, high locality). Data payloads drive Ayna's toggle tracking internally.
-
-* **Cycle-Level Memory System (`Ramulator 2.1`):**
-  * **DRAM Spec (`hbm3_fg_spec.py` / `hbm4_fg_spec.py`):** Uses Ramulator 2.1's Python-to-C++ specification generator to add a Fine-Grained Activate command (`ACT_FG`) with reduced `tFAW_FG = 0.75 × tFAW` and `tRRD_FG` constraints (Pillar 1). No manual C++ required.
-  * **Controller (`HBM34` + Thermal Refresh Manager):** A Python subclass of Ramulator 2.1's built-in `HBM34` controller overrides the refresh manager to implement per-layer `nREFI` scaling (`T < 70°C` → 1×, `70–80°C` → 2×, `> 80°C` → 4×) and `CKE` power-down gating. The override is a pure Python class — no C++ plugin.
-  * **Address Mapper (`tpamap_hbm.cpp`):** Extends Ramulator 2.1's existing HBM address decoder with a single XOR remap path: when a bank exceeds the thermal threshold, requests to that bank are remapped to the coolest available bank on a lower-temperature layer.
-
-* **Ayna Power Model (built-in plugin):**
-  * Registered as a plugin at controller construction time (`plugins=[ayna]`).
-  * Accumulates per-layer, per-bank-group command energy via `on_issue()` on every `ACT`, `ACT_FG`, `PRE`, `RD`, `WR`, `REF`, and `CKE_LO` event.
-  * Tracks `DQ`, `TSV`, and `BGBUS` toggle rates ($\alpha_{\text{DQ}}, \alpha_{\text{TSV}}, \alpha_{\text{BGBUS}}$) internally — no external toggle computation needed.
-  * Exposes `get_layer_power()` and `reset_epoch_counters()` to the Python epoch loop.
-
-* **Compact 3D-RC Thermal Solver (`rc_stack_solver.py`):**
-  * Models the 8-layer HBM stack + base logic die as a 3D node mesh: 8 layers × 4 bank groups per layer, plus a heat-sink boundary condition at the top.
-  * Backward-Euler integration (unconditionally stable) with $\Delta t = 1\text{ ms}$ thermal epoch.
-  * Outputs temperature at every node; the Python loop reads the per-layer maximum to drive `nREFI` and remap decisions.
-
-* **Micron Baseline (`micron_baseline.py`):** Implements the TN-41-01 analytical `IDD`-based power equations as a comparison reference. Run in parallel against Ayna output on `config0_baseline` to validate Ayna calibration.
-
----
-
-### 2. Closed-Loop Epoch Driver (Core Logic)
-
-The entire orchestration fits in `run_simulation.py`, the central script that replaces all inter-process bridging:
-
-```python
-import ramulator
-
-EPOCH_CYCLES = 1_000_000          # 1 ms thermal epoch @ 1 GHz
-N_EPOCHS     = 2_000              # 2 s simulated time
-
-hbm3   = ramulator.dram.HBM3(org_preset="HBM3_8Gb_8Hi",
-                               timing_preset="HBM3_4Gbps")
-
-ayna   = ramulator.power.AynaHBMPower(hbm_config=hbm3,
-                                       track_toggle_rates=True)
-
-ctrl   = ThermalAwareHBM34(dram=hbm3,          # Python subclass — see below
-                            plugins=[ayna],
-                            rc_solver=rc_stack_solver.RCStackSolver())
-
-sim    = ramulator.Simulation(frontend, mem)
-
-for epoch in range(N_EPOCHS):
-    sim.run_cycles(EPOCH_CYCLES)
-
-    power_per_layer = ayna.get_layer_power()          # [W] per layer
-    temps           = ctrl.rc_solver.step(power_per_layer)  # [°C] per layer
-
-    for layer_id, T in enumerate(temps):
-        ctrl.set_layer_trefi(layer_id, trefi_policy(T))
-
-    ayna.reset_epoch_counters()
+```mermaid
+flowchart LR
+    T[Request trace] --> R[Ramulator HBM34 controllers]
+    R --> A[Built-in Ayna plugin]
+    R --> H[Issued command and bank residency telemetry]
+    R --> C[Request completion accounting]
+    A --> E[Live cumulative energy snapshots]
+    E --> M[8 by 4 spatial power allocation]
+    H --> M
+    M --> RC[Backward-Euler thermal solver]
+    RC --> P[Temperature-aware demand scheduling and optional refresh]
+    P --> R
+    E --> O[CSV, JSON manifest, interactive report]
+    C --> O
+    RC --> O
 ```
 
-`ThermalAwareHBM34` is a Python subclass of `ramulator.controller.HBM34` that adds `set_layer_trefi()` and holds a reference to the RC solver — no C++ code is modified.
+`src_extensions/native/epoch_driver.cpp` links the pinned Ramulator shared library and registers the scheduler, refresh manager, and telemetry observer through Ramulator's component factory. It builds the existing External frontend, GenericDRAM memory system, HBM34 controller, open-page policy, pass-through address mapping, and Ayna plugin. The project trace driver supplies full DRAM address vectors to the memory system and advances it by actual controller ticks. Python calls this driver through a small C interface. Each channel has real controller and Ayna state.
 
----
+The driver computes arrival time from the request index and configured offered interval. A full queue delays acceptance and preserves the original arrival timestamp. A request keeps its address for its whole lifetime. Requests that conflict with an outstanding write, and writes that conflict with outstanding reads to the same address, wait at the trace head. Reads complete through Ramulator's callback. The driver schedules write completion at the write issue tick plus resolved `nCWL + nBL` and counts each transaction once. This dependency policy also makes same-address GUPS read/write pairs well defined. Reported latency includes acceptance backpressure as well as queued and device time.
 
-### 3. Repository & Codebase Structure
+## Power and thermal model
 
-```text
-hbm-thermal-scheduler/
-├── extern/
-│   └── ramulator2/                  # CMU-SAFARI Ramulator 2.1 (includes Ayna)
-├── src_extensions/
-│   ├── dram/
-│   │   └── hbm3_fg_spec.py          # Pillar 1: ACT_FG command + relaxed tFAW/tRRD via Python codegen
-│   ├── controller/
-│   │   └── thermal_hbm34.py         # Pillar 3: Python subclass — per-layer nREFI + CKE gating
-│   └── addr_mapper/
-│       └── tpamap_hbm.cpp           # Pillar 3: XOR hot-bank remap extension (minimal C++)
-├── thermal_engine/
-│   ├── rc_stack_solver.py           # 8-layer × 4-BG 3D RC mesh, backward-Euler solver
-│   └── micron_baseline.py           # TN-41-01 IDD analytical model (validation reference)
-├── configs/
-│   ├── config0_baseline.yaml        # Stock HBM3 + uniform stack refresh, Ayna enabled
-│   ├── config1_pillar1_fg.yaml      # ACT_FG fine-grained activation only
-│   ├── config3_pillar3_therm.yaml   # Thermal refresh + CKE gating + hot-bank remap
-│   └── config4_full_synergy.yaml    # Pillars 1 + 3 combined, closed-loop thermal feedback
-├── traces/
-│   ├── stream.trace                 # Bandwidth-bound (uniform access)
-│   ├── gups.trace                   # Latency-bound (irregular random access)
-│   └── llm_kvcache.trace            # Write-heavy, high-locality (LLM inference)
-└── scripts/
-    ├── run_simulation.py            # Epoch driver: sim.run_cycles → Ayna → RC solver → feedback
-    ├── run_ablation.py              # Sweeps all configs × all traces, writes results CSV
-    └── plot_results.py              # Power breakdown bars, Tj trajectories, EDP delta table
-```
+At each epoch boundary, Ramulator updates Ayna's native cumulative statistics without finalizing the simulation. Python differences consecutive snapshots using `ramulator.power.summarize()`. Each window preserves prior open-bank state and pending Ayna events. The channel breakdown contains activation, precharge, read and write transfers, all-bank refresh, and active and idle background energy. Auto-precharge accounting follows Ayna's convention for its reported total. The run rejects any new unmodeled command in the scored matrix.
 
----
+The HBM4 timing preset resolves a 250 ps controller half-clock tick. A 50,000-tick epoch lasts 12.5 µs. The same duration determines average power, request throughput, and the RC step. A drained fixed-work trace can end in a partial epoch. The RC solver advances that epoch by its actual duration.
 
-### 4. What Is and Is Not Custom Code
+Ayna supplies energy per pseudo-channel and a component breakdown per channel. The telemetry observer provides the relative spatial footprints of commands and bank residency. The allocator uses those footprints to distribute each exact pseudo-channel energy total over the eight DRAM layers and four quadrants, including the appropriate bank coverage for wildcard refresh and precharge. Spatial weights can differ from Ayna's internal event placement at an epoch boundary. The node energies still reconcile to channel totals. The Folded Banks base-die term is a separate 0.35 W input by default, distributed over four base-die nodes and included once in the run energy.
 
-| Component | Source | Lines of New Code |
-|-----------|--------|-------------------|
-| `hbm3_fg_spec.py` — ACT_FG command | Custom (Python codegen) | ~80 |
-| `thermal_hbm34.py` — refresh manager override | Custom (Python subclass) | ~120 |
-| `tpamap_hbm.cpp` — XOR bank remap | Custom (C++ extension, minimal) | ~100 |
-| `rc_stack_solver.py` — 3D RC thermal mesh | Custom (pure Python + NumPy) | ~200 |
-| `micron_baseline.py` — IDD analytical model | Custom (pure Python) | ~80 |
-| `run_simulation.py` — epoch orchestration | Custom (pure Python) | ~100 |
-| Ayna power model | **Built into Ramulator 2.1** | 0 |
-| Epoch stat collection | **`sim.stats` dict in Ramulator 2.1** | 0 |
-| IPC / bridge layer | **Not needed** | 0 |
+The stock and fine-grained variants use the same thermal layout. The Folded Banks variant additionally maps rows to eight modeled folds. Both variants retain the standard command set and use resolved timing presets. The project calibrates Ayna's IDD0 with a single-ACT microbenchmark to reach the configured energy-per-activation target relative to stock. The timing, energy calibration, placement, and base-die terms can be isolated. Native Ayna's data-toggle knobs model the requested statistical activity. Synthetic traces do not supply per-request data values.
 
-**Total estimated new code: ~680 lines** across Python and minimal C++.
+Use Ramulator's `CmdTraceRecorder` and the built-in `ayna_config()` and `ayna_trace()` exporters to compare the integrated results with standalone HBM-Power `HBM3_runner`. The replay includes the end tick for every pseudo-channel, even an idle one. Equivalence tests track backend consistency. HBM4 parameter accuracy is a separate question from runner agreement.
 
----
+## Policies and experiment matrix
 
-### 5. Evaluation Configurations
+The default matrix pairs each organization with either built-in FR-FCFS or the thermal scheduler under fixed all-bank refresh. The project scheduler first gets the built-in FR-FCFS choice. When the selected demand request targets a warm or hot region, it may choose a timing-ready request in the same row-hit class from a cooler band. Maintenance priority stays in the HBM34 controller. An age override restores the baseline choice after the configured wait. Defaults are 70 °C and 80 °C, with 0.5 °C hysteresis and a 512-tick age override.
 
-| Config | ACT_FG | Thermal nREFI | Hot-Bank Remap | CKE Gating |
-|--------|--------|--------------|----------------|------------|
-| `config0_baseline` | — | — | — | — |
-| `config1_pillar1_fg` | ✓ | — | — | — |
-| `config3_pillar3_therm` | — | ✓ | ✓ | ✓ |
-| `config4_full_synergy` | ✓ | ✓ | ✓ | ✓ |
+Adaptive refresh is a separate option. The refresh manager traverses Ramulator's physical pseudo-channel scopes and selects each interval from the hottest modeled quadrant in that scope. It enqueues ordinary `REFab` commands into Ramulator's priority queue and tracks due, queued, and issued events. The controller enforces the normal readiness and refresh timing rules. Per-bank refresh, CKE states, and true sub-row commands require additional energy coverage. The earlier TPAMAP address-rewrite prototype is retained for historical reference. The evaluated policy preserves logical and physical addresses.
 
-Each config is run against all three traces (STREAM, GUPS, LLM KV-cache). Key metrics collected per run:
+The default traces are STREAM-style, random-update, and synthetic KV-cache. The generator can produce balanced and moving-hotspot controls, seeded replicates, and address striping across real channels. Sustained mode uses a common duration and reports work completed during that window. Fixed-work mode requires completion of the same measured requests and drains their data transfers. It is the basis for EDP, defined as total energy times measured makespan.
 
-* Peak junction temperature $T_{j,\text{peak}}$ across all layers and epochs
-* Mean per-epoch power $\bar{P}_{\text{layer}}$ from Ayna
-* Energy-Delay Product (EDP) relative to `config0_baseline`
-* Useful bandwidth retention (RD+WR commands as a fraction of total commands)
+## Outputs and validation
+
+The run CSV contains one row per layer per epoch, including four quadrant temperatures and powers. Shared columns contain the epoch duration, completed bytes, and power components. Global totals are counted once per epoch. Fractional layer refresh counts are spatial shares of an issued command. The manifest preserves revisions, trace hashes and seed metadata when available, initial conditions, resolved timing and Ayna settings, per-channel command and refresh summaries, runtime, energy, and completion metrics.
+
+The interactive report offers peak temperature, matched-time policy deltas, Ayna power breakdown, completed bandwidth, and an epoch-selectable region heatmap. It marks recorded workload phase and refresh interval changes. Policy comparisons require matching trace identity, workload mode, offered rate, and thermal initial state. Fixed-work runs can differ in makespan, and their temperature deltas are only plotted at common sample times.
+
+`scripts/validate_architecture.py` exercises completion and drain, default scheduling order, cool-bank preference, hot-only progress, adaptive refresh coverage, RC energy balance and timestep convergence, and live-to-standalone Ayna equivalence. See the [README](README.md) for build, replay, and Slurm commands.

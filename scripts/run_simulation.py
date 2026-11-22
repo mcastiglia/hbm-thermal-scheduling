@@ -1,643 +1,474 @@
-#!/usr/bin/env python3
-"""
-run_simulation.py — Epoch-based Closed-Loop / Open-Loop Simulation Driver
-========================================================================
-Orchestrates cycle-accurate HBM simulation, power evaluation with Ayna,
-3D RC thermal solver integration, and closed-loop thermal scheduler feedback.
+"""Run a live Ramulator/Ayna epoch loop and export physical-time telemetry."""
 
-Closed-Loop Sequence (Pillar 3):
---------------------------------
-    for epoch in range(N_EPOCHS):
-        sim.run_cycles(EPOCH_CYCLES)
-        power_per_layer = ayna.get_layer_power()
-        temps = rc_solver.step(power_per_layer)
-        if thermal_feedback:
-            for layer_id, T in enumerate(temps):
-                ctrl.set_layer_trefi(layer_id, trefi_policy(T))
-            addr_mapper.update_remap_table(rc_solver.get_dram_mesh())
-        ayna.reset_epoch_counters()
-
-Outputs:
---------
-Per-epoch, per-layer power, temperature, and command counts written to CSV:
-    config, trace, epoch, layer, power_W, temp_C, num_act, num_rd, num_wr, num_ref
-
-EEL 6938 — HBM Thermal Scheduler
-Michael Castiglia & Gabriel Martin | Fall 2026 | UCF
-"""
-
-import sys
-import os
 import argparse
 import csv
-import time
-import yaml
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from functools import lru_cache
+from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import numpy as np
-from typing import List, Dict, Any, Tuple, Optional
+import yaml
 
-# Add submodules and project root to Python search path
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RAMULATOR_ROOT = os.path.join(PROJECT_ROOT, "submodules", "ramulator2")
-RAMULATOR_PYTHON = os.path.join(RAMULATOR_ROOT, "python")
-
-sys.path.insert(0, RAMULATOR_PYTHON)
-sys.path.insert(0, RAMULATOR_ROOT)
-sys.path.insert(0, PROJECT_ROOT)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+RAMULATOR_ROOT = PROJECT_ROOT / "submodules/ramulator2"
+sys.path[:0] = [str(PROJECT_ROOT), str(RAMULATOR_ROOT / "python")]
 
 import ramulator
 import ramulator.power
-import tests.controller_scheduling.harness as cs
-from thermal_engine.rc_stack_solver import RCStackSolver3D, RCStackSolver1D
-from src_extensions.controller.thermal_hbm34 import (
-    ThermalAwareController,
-    ThermalRefreshPolicy,
-)
-from src_extensions.addr_mapper.tpamap_hbm import ThermallyProtectedAddressMapper
 from src_extensions.dram.hbm3_fg_spec import HBM3FineGrained
 from src_extensions.dram.hbm4_fg_spec import HBM4FineGrained
 from src_extensions.dram.hbm4_fb_spec import HBM4FoldedBanks
-from ramulator.dram.hbm4 import HBM4
-from ramulator.dram.hbm3 import HBM3
+from src_extensions.native.driver import EpochDriver
+from thermal_engine.rc_stack_solver import RCStackSolver3D
+
+ENERGY_COMPONENTS = {
+    "activation": ("E_act",),
+    "precharge": ("E_pre",),
+    "read": ("E_RD", "E_RDA"),
+    "write": ("E_WR", "E_WRA"),
+    "refresh": ("E_ref_AB",),
+    "active_background": ("E_bg_act",),
+    "idle_background": ("E_bg_pre",),
+}
+ENERGY_NAMES = (*ENERGY_COMPONENTS, "base_die")
+CSV_COLUMNS = (
+    "config", "trace", "epoch", "layer", "power_W", "temp_C",
+    "num_act", "num_rd", "num_wr", "num_ref", "remapped_accesses",
+    "epoch_end_tick", "epoch_end_s", "epoch_duration_s", "base_power_W",
+    "completed_bytes", "accepted_requests", "completed_reads", "completed_writes",
+    "power_components_W", "region_temps_C", "region_power_W", "warm_threshold_C",
+)
 
 
-class HBM3Simulation:
-    """
-    Simulation wrapper around Ramulator 2.1 HBM3/HBM4 memory controller.
-    Streams memory requests from trace files, applies address remapping,
-    and executes cycle ticks.
-    """
+def project_path(path):
+    return PROJECT_ROOT / Path(path)
 
-    def __init__(
-        self,
-        trace_path: str,
-        standard: str = "HBM4",
-        org_preset: str = "HBM4_32Gb_8Hi",
-        timing_preset: str = "HBM4_8000Mbps",
-        addr_mapper: Optional[ThermallyProtectedAddressMapper] = None,
-        thermal_ctrl: Optional[ThermalAwareController] = None,
-        fine_grained_act: bool = False,
-        folded_banks: bool = False,
+
+def write_json(path, payload):
+    path.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+@lru_cache(maxsize=None)
+def revision(path):
+    return subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+@lru_cache(maxsize=1)
+def implementation_digest():
+    paths = [PROJECT_ROOT / "CMakeLists.txt"]
+    for directory in ("scripts", "src_extensions", "thermal_engine"):
+        paths.extend(path for path in (PROJECT_ROOT / directory).rglob("*")
+                     if path.suffix in {".cpp", ".py"})
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(PROJECT_ROOT)).encode() + b"\0")
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def controllers(snapshot):
+    ctrls = snapshot["stats"]["controller"]
+    return ctrls if isinstance(ctrls, list) else [ctrls]
+
+
+def ayna_stats(controller):
+    return next(plugin for plugin in controller["controller_plugin"] if plugin["impl"] == "Ayna")
+
+
+def make_dram(cfg):
+    standard = cfg.get("standard", "HBM4").upper()
+    fg, fb = cfg.get("fine_grained_act", False), cfg.get("folded_banks", False)
+    if standard not in ("HBM3", "HBM4") or (fg and fb) or (fb and standard != "HBM4"):
+        raise ValueError("Choose stock or fine-grained HBM3/HBM4, or Folded Banks HBM4")
+    stock_class = getattr(ramulator.dram, standard)
+    default_org = "HBM4_32Gb_8Hi" if standard == "HBM4" else "HBM3_8Gb_8hi"
+    stock_timing = "HBM4_8000Mbps" if standard == "HBM4" else "HBM3_6400Mbps"
+    timing = cfg.get("timing_preset", "HBM4_8000Mbps_folded_banks" if fb else stock_timing)
+    org = cfg.get("org_preset", default_org)
+    if fb:
+        variant_class = HBM4FoldedBanks
+        default_scale = HBM4FoldedBanks.E_ACT_SCALE
+    elif fg:
+        variant_class = HBM4FineGrained if standard == "HBM4" else HBM3FineGrained
+        default_scale = variant_class.E_ACT_SCALE
+    else:
+        variant_class = stock_class
+        default_scale = 1.0
+
+    default_stock_timing = timing if timing in stock_class.timing_presets and not fb else stock_timing
+    stock = stock_class(org_preset=org, timing_preset=cfg.get("reference_timing_preset", default_stock_timing))
+    variant = stock if cfg.get("stock_timing", False) else variant_class(org_preset=org, timing_preset=timing)
+    scale = float(cfg.get("activation_energy_scale", default_scale))
+    if not 0 < scale <= 2:
+        raise ValueError("activation_energy_scale must lie in (0, 2]")
+    return stock, variant, scale
+
+
+def native_config(dram, power, policy, folded, channels, record_path=None, *, closed_page=False):
+    plugins = [ramulator.controller_plugin.Ayna(power=power)]
+    if record_path is not None:
+        plugins.append(ramulator.controller_plugin.CmdTraceRecorder(path=str(record_path)))
+    controller = ramulator.controller.HBM34(
+        dram=dram, addr_mapper=ramulator.addr_mapper.PassThroughAddrMapper(),
+        scheduler=ramulator.scheduler.FRFCFS(), refresh_manager=ramulator.refresh_manager.AllBank(),
+        row_policy=(ramulator.row_policy.ClosedCAP(cap=1) if closed_page else ramulator.row_policy.Open()),
+        controller_plugins=plugins,
+    )
+    memory = ramulator.memory_system.GenericDRAM(
+        clock_ratio=1, controllers=[controller] * channels,
+        channel_mapper=ramulator.channel_mapper.PassThroughChannelMapper(),
+    ).to_config()
+    for ctrl in memory["controllers"]:
+        ctrl["controller_plugins"].append({"impl": "EpochTelemetry"})
+        if policy.get("temperature_scheduler", False):
+            ctrl["scheduler"] = {"impl": "ThermalFRFCFS"}
+        if policy.get("temperature_refresh", False):
+            ctrl["refresh_manager"] = {"impl": "ThermalAllBank"}
+    return {
+        "frontend": {"impl": "External", "clock_ratio": 1}, "memory_system": memory,
+        "folded": folded, "warm": policy.get("threshold_warm_C", 70.0),
+        "hot": policy.get("threshold_hot_C", 80.0),
+        "hysteresis": policy.get("hysteresis_C", 0.5), "max_wait": policy.get("max_wait_ticks", 512),
+    }
+
+
+def resolved_timing(dram):
+    return dict(zip(dram.timing_params, dram.to_config()["timing"]))
+
+
+def calibrate_activation(stock, variant, power, scale):
+    """Set Ayna IDD0 using its response to a single native ACT on each timing preset."""
+    if scale == 1.0 and resolved_timing(stock) == resolved_timing(variant):
+        return power, None
+    if "iDD0" in power["overrides"]:
+        raise ValueError("Set activation_energy_scale or an iDD0 override, rather than both")
+
+    with TemporaryDirectory(prefix="hbm-act-") as tmp:
+        trace = Path(tmp) / "one.trace"
+        trace.write_text("R 0,0,0,0,0,0,0\n", encoding="ascii")
+
+        def sample(dram, settings):
+            config = native_config(dram, settings, {}, False, 1)
+            with EpochDriver(config, trace) as sim:
+                snapshot = sim.advance(50_000)
+            if snapshot["channels"][0]["counts"].get("ACT") != 1 or not snapshot["done"]:
+                raise RuntimeError("Ayna calibration requires one completed read and one ACT")
+            return ayna_stats(controllers(snapshot)[0])
+
+        reference = sample(stock, power)
+        raw = sample(variant, power)
+        t = resolved_timing(variant)
+        target = scale * reference["E_act"]
+        # IDD0 enters Ayna's ACT equation linearly. Its other components keep
+        # their own currents and the variant keeps its actual device timings.
+        slope_pJ_per_mA = raw["vDD"] * (t["nRAS"] + t["nRP"]) * t["tCK_ps"] / 1000
+        current = raw["iDD0"] + (target - raw["E_act"]) / slope_pJ_per_mA
+        if current <= 0:
+            raise ValueError("Requested activation energy yields a non-positive IDD0")
+        calibrated = {**power, "overrides": {**power["overrides"], "iDD0": current}}
+        check = sample(variant, calibrated)
+        if not np.isclose(check["E_act"], target, rtol=1e-6, atol=1e-5):
+            raise RuntimeError("Ayna ACT calibration did not reach the requested energy")
+        unaffected = ("E_pre", "E_RD", "E_WR", "E_bg_act", "E_bg_pre", "E_ref_AB")
+        if any(not np.isclose(check[key], raw[key], rtol=1e-6, atol=1e-5) for key in unaffected):
+            raise RuntimeError("Ayna IDD0 calibration changed energy outside the ACT component")
+        return calibrated, {
+            "stock_ACT_pJ": reference["E_act"], "target_ACT_pJ": target,
+            "measured_ACT_pJ": check["E_act"], "iDD0_mA": current,
+        }
+
+
+def allocate_power(snapshot, previous, elapsed, base_power):
+    """Use Ayna's domain energy totals and component-weighted physical footprints."""
+    component_pJ = dict.fromkeys(ENERGY_COMPONENTS, 0.0)
+    mesh_pJ = np.zeros(32)
+    commands = np.zeros((7, 32))
+    current_power = ramulator.power.summarize(snapshot["stats"])
+    prior_power = ramulator.power.summarize(previous["stats"])
+    channel_epochs = []
+    for current, prior, channel, ctrl, prev_ctrl in zip(
+        current_power, prior_power, snapshot["channels"], controllers(snapshot), controllers(previous), strict=True
     ):
-        self.trace_path = trace_path
-        self.standard = standard.upper()
-        self.is_hbm4 = (self.standard == "HBM4")
-        self.org_preset = org_preset
-        self.timing_preset = timing_preset
-        self.addr_mapper = addr_mapper
-        self.thermal_ctrl = thermal_ctrl
-        self.fine_grained_act = fine_grained_act
-        self.folded_banks = folded_banks
-
-        self.num_layers = 8
-        self.num_bgs = 4
-
-        # Epoch command counters per layer (8 layers)
-        self.epoch_act = [0] * self.num_layers
-        self.epoch_rd = [0] * self.num_layers
-        self.epoch_wr = [0] * self.num_layers
-        self.epoch_ref = [0] * self.num_layers
-
-        # Instantiate DRAM spec (Stock vs Fine-Grained ACT_FG vs Folded Banks FB-HBM)
-        if self.is_hbm4:
-            if self.folded_banks:
-                self.dram = HBM4FoldedBanks(
-                    org_preset=org_preset,
-                    timing_preset=timing_preset,
-                )
-            elif self.fine_grained_act:
-                self.dram = HBM4FineGrained(
-                    org_preset=org_preset,
-                    timing_preset=timing_preset,
-                )
-            else:
-                self.dram = HBM4(
-                    org_preset=org_preset,
-                    timing_preset=timing_preset,
-                )
-        else:
-            if self.fine_grained_act:
-                self.dram = HBM3FineGrained(
-                    org_preset=org_preset,
-                    timing_preset=timing_preset,
-                )
-            else:
-                self.dram = HBM3(
-                    org_preset=org_preset,
-                    timing_preset=timing_preset,
-                )
-
-        # Wire up Ayna power model plugin
-        self.ayna_plugin = ramulator.controller_plugin.Ayna(
-            power=ramulator.power.ayna_power()
+        raw = ayna_stats(ctrl)
+        prior_raw = ayna_stats(prev_ctrl)
+        if raw["unmodelled_commands"] != prior_raw["unmodelled_commands"]:
+            raise RuntimeError(f"{current.channel} issued commands without Ayna coverage: {channel['counts']}")
+        domains = np.array(current.domain_energy_pJ) - np.array(prior.domain_energy_pJ)
+        components = np.array([
+            sum(current.breakdown_pJ[key] - prior.breakdown_pJ[key] for key in keys)
+            for keys in ENERGY_COMPONENTS.values()
+        ])
+        total = current.energy_pJ - prior.energy_pJ
+        if not (np.isclose(domains.sum(), total, rtol=1e-9, atol=1e-5) and
+                np.isclose(components.sum(), total, rtol=1e-9, atol=1e-5)):
+            raise RuntimeError(f"Ayna component and domain energies do not reconcile for {current.channel}")
+        weights = np.array(channel["weights"])
+        commands += weights.sum(axis=0)
+        # Preserve idle power in every populated domain and conserve the
+        # exact domain energy even when issue and energy land in adjacent epochs.
+        totals_by_component = weights.sum(axis=(0, 2))
+        coefficients = np.divide(
+            np.maximum(components, 0), totals_by_component,
+            out=np.zeros_like(components), where=totals_by_component != 0,
         )
+        for domain_weight, energy in zip(weights, domains, strict=True):
+            footprint = coefficients @ domain_weight
+            if not footprint.sum():
+                footprint = domain_weight[-1]
+            mesh_pJ += energy * footprint / footprint.sum()
+        for key, value in zip(component_pJ, components, strict=True):
+            component_pJ[key] += float(value)
 
-        # Instantiate Controller Under Test
-        self.dut = cs.ControllerUnderTest.make_hbm34(
-            self.dram,
-            refresh_manager=ramulator.refresh_manager.AllBank(),
-            row_policy=ramulator.row_policy.Open(),
-            addr_mapper=ramulator.addr_mapper.PassThroughAddrMapper(),
-            controller_plugins=[self.ayna_plugin],
-        )
+        refresh, old_refresh = ctrl["refresh_manager"], prev_ctrl["refresh_manager"]
+        channel_epochs.append({
+            "channel": current.channel, "energy_pJ": total, "domain_energy_pJ": domains.tolist(),
+            "commands": channel["counts"], "unmodelled_commands": raw["unmodelled_commands"],
+            "refresh_due": (int(refresh["refresh_due"]) - int(old_refresh["refresh_due"])
+                            if "refresh_due" in refresh else None),
+            "refresh_enqueued": (int(refresh["refresh_enqueued"]) - int(old_refresh["refresh_enqueued"])
+                                 if "refresh_enqueued" in refresh else None),
+            "refresh_issued": channel["counts"].get("REFab", 0),
+            "refresh_intervals_ticks": [int(ticks) for ticks in refresh["refresh_intervals_ticks"]]
+            if "refresh_intervals_ticks" in refresh else None,
+        })
 
-        # Trace loading and request streaming state
-        self.requests: List[Tuple[str, List[int], int, int]] = []
-        self._load_trace(trace_path)
-        self.req_ptr = 0
-        self.total_trace_reqs = len(self.requests)
-
-        self.current_cycle = 0
-
-    def _load_trace(self, path: str):
-        """Preload trace requests into memory."""
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"Trace file not found: {path}")
-
-        print(f"[trace] Loading trace: {path} (DRAM: {self.standard}) ...")
-        t0 = time.time()
-        with open(path, "r") as f:
-            for line in f:
-                parts = line.strip().split()
-                if len(parts) != 2:
-                    continue
-                op = "Read" if parts[0] == "R" else "Write"
-                ch, pc, sid, bg, bk, row, col = map(int, parts[1].split(","))
-
-                # Native HBM4 vs Folded Banks vs HBM3 topology mapping
-                if self.is_hbm4:
-                    hbm_bg = bg % 2
-                    hbm_bk = bk % 8
-                    bg_quadrant = hbm_bg * 2 + (hbm_bk // 4)  # 4 thermal quadrants (0..3)
-                    if self.folded_banks:
-                        flat_bank = hbm_bg * 8 + hbm_bk
-                        layer = HBM4FoldedBanks.map_folded_layer(sid, flat_bank, row, self.num_layers)
-                    else:
-                        layer = (sid * 4 + bg_quadrant) % self.num_layers
-                else:
-                    hbm_bg = bg % 4
-                    hbm_bk = bk % 4
-                    bg_quadrant = hbm_bg
-                    layer = (sid * 4 + bg_quadrant) % self.num_layers
-
-                # Build address vector
-                addr = self.dut.addr_vec(
-                    Channel=ch,
-                    PseudoChannel=pc,
-                    Sid=sid,
-                    BankGroup=hbm_bg,
-                    Bank=hbm_bk,
-                    Row=row,
-                    Column=col,
-                )
-                self.requests.append((op, addr, layer, bg_quadrant))
-
-        t1 = time.time()
-        print(f"[trace] Loaded {len(self.requests):,} requests in {t1 - t0:.2f} s")
-
-    def run_cycles(self, cycles: int):
-        """
-        Advance the simulation by the specified number of controller clock cycles.
-        Pushes pending requests into the controller queue and monitors command dispatch.
-        """
-        end_cycle = self.current_cycle + cycles
-
-        while self.current_cycle < end_cycle:
-            # 1. Advance thermal controller cycle timers (per-layer refresh)
-            if self.thermal_ctrl is not None:
-                due_refreshes = self.thermal_ctrl.tick_cycle()
-                for l in due_refreshes:
-                    self.epoch_ref[l] += 1
-
-            # 2. Try to enqueue next request from trace
-            if self.req_ptr < self.total_trace_reqs:
-                op, addr, layer, bg = self.requests[self.req_ptr]
-
-                # Apply TPAMAP dynamic bank remapping if active
-                if self.addr_mapper is not None and self.addr_mapper.active_remaps_count > 0:
-                    dst_layer, dst_bg = self.addr_mapper.remap(layer, bg)
-                    if (dst_layer, dst_bg) != (layer, bg):
-                        new_addr = list(addr)
-                        new_addr[2] = dst_layer // 4  # Sid (0 or 1)
-                        if self.is_hbm4:
-                            orig_bk = addr[4]
-                            new_addr[3] = dst_bg // 2                       # BankGroup (0 or 1 in HBM4)
-                            new_addr[4] = (dst_bg % 2) * 4 + (orig_bk % 4)  # Bank (0..7 in HBM4)
-                        else:
-                            new_addr[3] = dst_bg                            # BankGroup (0..3 in HBM3)
-                        addr = new_addr
-
-                try:
-                    self.dut.send_request(op, addr)
-                    self.req_ptr += 1
-                except RuntimeError:
-                    # Request buffer currently full; retry next cycle
-                    pass
-            else:
-                self.req_ptr = 0
-
-            # 3. Advance controller by one cycle tick
-            issued_commands = self.dut.tick()
-            self.current_cycle += 1
-
-            # 4. Track issued commands per DRAM layer
-            for cmd in issued_commands:
-                if len(cmd.addr_vec) >= 4:
-                    sid = cmd.addr_vec[2]
-                    bg = cmd.addr_vec[3]
-                    bk = cmd.addr_vec[4]
-                    if sid != -1 and bg != -1:
-                        if self.is_hbm4:
-                            flat_bank = bg * 8 + (bk if bk != -1 else 0)
-                            if self.folded_banks:
-                                row = cmd.addr_vec[5] if len(cmd.addr_vec) >= 6 and cmd.addr_vec[5] != -1 else 0
-                                layer = HBM4FoldedBanks.map_folded_layer(sid, flat_bank, row, self.num_layers)
-                            else:
-                                layer = (sid * 4 + (flat_bank // 4)) % self.num_layers
-                        else:
-                            layer = (sid * 4 + bg) % self.num_layers
-                        c_name = cmd.command
-                        if c_name == "ACT":
-                            self.epoch_act[layer] += 1
-                        elif c_name in ("RD", "RDA"):
-                            self.epoch_rd[layer] += 1
-                        elif c_name in ("WR", "WRA"):
-                            self.epoch_wr[layer] += 1
-                        elif c_name in ("REFab", "REFpb"):
-                            self.epoch_ref[layer] += 1
-
-    def reset_epoch_counters(self):
-        """Reset per-layer command counters for the next epoch window."""
-        self.epoch_act = [0] * self.num_layers
-        self.epoch_rd = [0] * self.num_layers
-        self.epoch_wr = [0] * self.num_layers
-        self.epoch_ref = [0] * self.num_layers
+    if not np.isclose(mesh_pJ.sum(), sum(component_pJ.values()), rtol=1e-9, atol=1e-5):
+        raise RuntimeError("Thermal allocation does not conserve Ayna energy")
+    component_W = {key: value * 1e-12 / elapsed for key, value in component_pJ.items()}
+    component_W["base_die"] = base_power
+    return mesh_pJ.reshape(8, 4) * 1e-12 / elapsed, commands.reshape(7, 8, 4), component_W, channel_epochs
 
 
-# Alias for HBM3/HBM4
-HBMSimulation = HBM3Simulation
+def percentile_ticks(histogram, percentile):
+    total = sum(histogram.values())
+    if not total:
+        return None
+    rank = max(1, int(np.ceil(total * percentile / 100)))
+    for ticks, count in sorted(histogram.items()):
+        rank -= count
+        if rank <= 0:
+            return ticks
 
 
-class AynaEpochPowerModel:
-    """
-    Computes per-layer power consumption over each simulation epoch based
-    on Ayna's empirical characterization for HBM3 / HBM4.
-    """
-
-    def __init__(self, sim: HBM3Simulation, stack_channels: int = 8):
-        self.sim = sim
-        self.stack_channels = stack_channels
-
-        is_hbm4 = getattr(sim, "is_hbm4", True)
-        is_fg = getattr(sim, "fine_grained_act", False)
-        is_fb = getattr(sim, "folded_banks", False)
-
-        if is_hbm4:
-            # HBM4 parameters (8000 Mbps, 0.500 ns clock)
-            self.t_ck_ns = 0.500
-            base_act = 1450.0
-            if is_fb:
-                self.E_ACT_pJ = base_act * HBM4FoldedBanks.E_ACT_SCALE
-                self.base_power_W = HBM4FoldedBanks.P_BASE_DIE_W
-            elif is_fg:
-                self.E_ACT_pJ = base_act * HBM4FineGrained.E_ACT_SCALE
-                self.base_power_W = 0.0
-            else:
-                self.E_ACT_pJ = base_act
-                self.base_power_W = 0.0
-            self.E_RD_pJ = 920.0
-            self.E_WR_pJ = 610.0
-            self.E_REF_pJ = 2800.0
-            self.P_BG_PER_LAYER_W = (0.175 / 8.0) * self.stack_channels
-        else:
-            self.base_power_W = 0.0
-            # HBM3 parameters (6400 Mbps, 0.625 ns clock)
-            self.t_ck_ns = 0.625
-            base_act = 1713.3
-            self.E_ACT_pJ = base_act * (HBM3FineGrained.E_ACT_SCALE if is_fg else 1.0)
-            self.E_RD_pJ = 1088.0
-            self.E_WR_pJ = 707.5
-            self.E_REF_pJ = 3262.3
-            self.P_BG_PER_LAYER_W = (0.15664 / 8.0) * self.stack_channels
-
-    def get_layer_power(
-        self,
-        epoch_cycles: int = 50000,
-        t_ck_ns: Optional[float] = None,
-        epoch_duration_s: Optional[float] = None,
-    ) -> List[float]:
-        """
-        Calculate active average power in Watts for each of the 8 DRAM layers.
-        Uses active cycle duration (epoch_cycles * t_ck) to accurately reflect
-        the dynamic power during memory execution.
-        """
-        actual_t_ck = t_ck_ns if t_ck_ns is not None else self.t_ck_ns
-        active_time_s = (
-            epoch_duration_s
-            if epoch_duration_s is not None
-            else (epoch_cycles * actual_t_ck * 1e-9)
-        )
-        power_per_layer = []
-
-        for l in range(self.sim.num_layers):
-            n_act = self.sim.epoch_act[l]
-            n_rd = self.sim.epoch_rd[l]
-            n_wr = self.sim.epoch_wr[l]
-            n_ref = self.sim.epoch_ref[l]
-
-            e_dyn_channel_pJ = (
-                n_act * self.E_ACT_pJ
-                + n_rd * self.E_RD_pJ
-                + n_wr * self.E_WR_pJ
-                + n_ref * self.E_REF_pJ
-            )
-
-            e_dyn_stack_J = (e_dyn_channel_pJ * 1e-12) * self.stack_channels
-            p_dyn_W = e_dyn_stack_J / active_time_s if active_time_s > 0 else 0.0
-            p_total_layer_W = p_dyn_W + self.P_BG_PER_LAYER_W
-            power_per_layer.append(p_total_layer_W)
-
-        return power_per_layer
-
-    def reset_epoch_counters(self):
-        """Clear epoch command counters in the simulation."""
-        self.sim.reset_epoch_counters()
+def workload_phase(trace_info, last_request, trace_requests):
+    if last_request < 0:
+        return None
+    index = last_request % trace_requests
+    for phase in trace_info.get("generator", {}).get("phases", ()):
+        if index < phase["requests"]:
+            return phase["name"]
+        index -= phase["requests"]
+    return None
 
 
 def run_simulation(
-    config_path: str,
-    trace_override: Optional[str] = None,
-    epochs_override: Optional[int] = None,
-    epoch_cycles_override: Optional[int] = None,
-    output_csv_override: Optional[str] = None,
+    config_path, trace_override=None, epochs_override=None, epoch_cycles_override=None,
+    output_csv_override=None, *, config_overrides=None, command_trace=None,
 ):
-    with open(config_path, "r") as f:
-        cfg = yaml.safe_load(f)
-
-    config_name = cfg.get("name", "config0_baseline")
-    trace_file = trace_override or cfg["simulation"].get("trace", "traces/stream.trace")
-    num_epochs = epochs_override or cfg["simulation"].get("num_epochs", 100)
-    epoch_cycles = epoch_cycles_override or cfg["simulation"].get("epoch_cycles", 50000)
-    output_csv = output_csv_override or cfg["simulation"].get(
-        "output_csv", f"results/{config_name}_results.csv"
+    config_path = project_path(config_path)
+    cfg = yaml.safe_load(config_path.read_text())
+    for section, overrides in (config_overrides or {}).items():
+        cfg.setdefault(section, {}).update(overrides)
+    sim_cfg = cfg["simulation"]
+    trace = project_path(trace_override or sim_cfg["trace"])
+    output = project_path(output_csv_override or sim_cfg["output_csv"])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if command_trace is not None:
+        command_trace = project_path(command_trace)
+        command_trace.parent.mkdir(parents=True, exist_ok=True)
+    epoch_count = epochs_override if epochs_override is not None else sim_cfg.get("num_epochs", 50)
+    epoch_ticks = epoch_cycles_override if epoch_cycles_override is not None else sim_cfg.get("epoch_cycles", 50_000)
+    mode = sim_cfg.get("mode", "sustained")
+    channels = sim_cfg.get("channels", 1)
+    interval = sim_cfg.get("arrival_interval_ticks", 1)
+    limit = sim_cfg.get("request_limit", 0)
+    if mode not in ("fixed-work", "sustained") or min(epoch_count, epoch_ticks, channels, interval) < 1 or limit < 0:
+        raise ValueError("Use positive epoch/count/channel/arrival settings and a nonnegative request limit")
+    dram_cfg = cfg["dram"]
+    stock, dram, energy_scale = make_dram(dram_cfg)
+    folded = dram_cfg.get("folded_banks", False)
+    folded_placement = folded and not dram_cfg.get("stock_placement", False)
+    base_power = float(cfg.get("power", {}).get("base_die_W", HBM4FoldedBanks.P_BASE_DIE_W if folded else 0.0))
+    if not np.isfinite(base_power) or base_power < 0:
+        raise ValueError("base_die_W must be finite and nonnegative")
+    power_cfg = cfg.get("power", {})
+    pattern = ramulator.power.DataPattern(**power_cfg["data_pattern"]) if "data_pattern" in power_cfg else None
+    power = ramulator.power.ayna_power(data_pattern=pattern, **power_cfg.get("overrides", {}))
+    power, calibration = calibrate_activation(stock, dram, power, energy_scale)
+    policy = cfg.get("policy", {})
+    config = native_config(dram, power, policy, folded_placement, channels, command_trace)
+    timing = resolved_timing(dram)
+    seconds_per_tick = timing["tCK_ps"] * 1e-12
+    epoch_seconds = epoch_ticks * seconds_per_tick
+    thermal = cfg.get("thermal", {})
+    if (thermal.get("num_dram_layers", 8), thermal.get("num_bgs", 4)) != (8, 4):
+        raise ValueError("The native physical mapping uses eight layers and four quadrants")
+    solver = RCStackSolver3D(
+        r_th_layer_1d=thermal.get("r_th_layer", 0.5), c_th_layer_1d=thermal.get("c_th_layer", 0.2),
+        r_th_sink_1d=thermal.get("r_th_sink", 0.5), r_th_lat=thermal.get("r_th_lat", 2.0),
+        t_amb=thermal.get("t_amb", 65.0), dt=epoch_seconds,
     )
+    initial = np.broadcast_to(np.asarray(thermal.get("initial_temp_C", solver.t_amb), dtype=float), (8, 4)).copy()
+    if "initial_hotspot_C" in thermal:
+        initial[0, 0] = thermal["initial_hotspot_C"]
+    solver.T[4:] = initial.ravel()
 
-    dram_cfg = cfg.get("dram", {})
-    standard = dram_cfg.get("standard", "HBM4").upper()
-    fine_grained_act = dram_cfg.get("fine_grained_act", False)
-    folded_banks = dram_cfg.get("folded_banks", False)
-    policy_cfg = cfg.get("policy", {})
-    thermal_feedback_enabled = policy_cfg.get("thermal_feedback", False)
-    trefi_scaling_enabled = policy_cfg.get("trefi_scaling", False)
-    tpamap_enabled = policy_cfg.get("tpamap_remap", False)
+    run_name = cfg["name"]
+    latency_hist = Counter()
+    epoch_stats = []
+    peak = float(initial.max())
+    above_threshold = 0.0
+    powers_J = dict.fromkeys(ENERGY_NAMES, 0.0)
+    with trace.open("rb") as source:
+        trace_info = {"path": str(trace), "sha256": hashlib.file_digest(source, "sha256").hexdigest()}
+    trace_metadata = trace.with_suffix(".meta.json")
+    if trace_metadata.exists():
+        trace_info["generator"] = json.loads(trace_metadata.read_text())
+    print(f"{run_name} / {trace.name}: {mode}, {epoch_ticks} ticks per epoch ({epoch_seconds:g} s), {channels} channel(s)")
 
-    if not os.path.isabs(trace_file):
-        trace_file = os.path.join(PROJECT_ROOT, trace_file)
-
-    if not os.path.isabs(output_csv):
-        output_csv = os.path.join(PROJECT_ROOT, output_csv)
-
-    os.makedirs(os.path.dirname(output_csv), exist_ok=True)
-
-    default_org = "HBM4_32Gb_8Hi" if standard == "HBM4" else "HBM3_8Gb_8hi"
-    default_timing = "HBM4_8000Mbps_folded_banks" if folded_banks else ("HBM4_8000Mbps" if standard == "HBM4" else "HBM3_6400Mbps")
-
-    print("=" * 65)
-    print("  HBM Thermal Scheduler — Simulation Run")
-    print("=" * 65)
-    print(f"  Configuration:    {config_name}")
-    print(f"  DRAM Standard:    {standard}")
-    print(f"  Folded Banks (FB):{'ENABLED (3D Subarray Folding + 64B MAT)' if folded_banks else 'DISABLED'}")
-    print(f"  Fine-Grained ACT: {'ENABLED (ACT_FG: 256B sub-row)' if fine_grained_act else 'DISABLED (Stock: 1KB row)'}")
-    print(f"  Thermal Feedback: {'ENABLED (Closed-Loop)' if thermal_feedback_enabled else 'DISABLED (Open-Loop)'}")
-    print(f"  Trace File:       {os.path.basename(trace_file)}")
-    print(f"  Total Epochs:     {num_epochs:,}")
-    print(f"  Epoch Cycles:     {epoch_cycles:,} cycles")
-    print(f"  Results CSV:      {output_csv}")
-    print("=" * 65)
-
-    # 1. Initialize optional thermal controller & address mapper for closed loop
-    thermal_ctrl = (ThermalAwareController(
-            num_layers=8,
-            threshold_warm_C=policy_cfg.get("threshold_warm_C", 70.0),
-            threshold_hot_C=policy_cfg.get("threshold_hot_C", 80.0),
-        )
-        if trefi_scaling_enabled
-        else None
-    )
-
-    addr_mapper = (
-        ThermallyProtectedAddressMapper(
-            num_layers=8,
-            num_bgs=4,
-            hotspot_threshold_C=policy_cfg.get("threshold_warm_C", 70.0),
-            destination_max_C=policy_cfg.get(
-                "remap_destination_max_C", 75.0
-            ),
-            min_cooling_delta_C=policy_cfg.get(
-                "remap_min_cooling_delta_C", 3.0
-            ),
-        )
-        if tpamap_enabled
-        else None
-    )
-
-    # 2. Initialize Simulator & Power Model
-    sim = HBM3Simulation(
-        trace_path=trace_file,
-        standard=standard,
-        org_preset=dram_cfg.get("org_preset", default_org),
-        timing_preset=dram_cfg.get("timing_preset", default_timing),
-        addr_mapper=addr_mapper,
-        thermal_ctrl=thermal_ctrl,
-        fine_grained_act=fine_grained_act,
-        folded_banks=folded_banks,
-    )
-    ayna = AynaEpochPowerModel(sim, stack_channels=8)
-
-    th_cfg = cfg.get("thermal", {})
-    epoch_dt = th_cfg.get("dt", 0.05)
-    rc_solver = RCStackSolver3D(
-        num_dram_layers=th_cfg.get("num_dram_layers", 8),
-        num_bgs=th_cfg.get("num_bgs", 4),
-        r_th_layer_1d=th_cfg.get("r_th_layer", 0.5),
-        c_th_layer_1d=th_cfg.get("c_th_layer", 0.2),
-        r_th_sink_1d=th_cfg.get("r_th_sink", 0.5),
-        r_th_lat=th_cfg.get("r_th_lat", 2.0),
-        t_amb=th_cfg.get("t_amb", 65.0),
-        dt=epoch_dt,
-    )
-
-    trace_name = os.path.basename(trace_file)
-
-    csv_file = open(output_csv, "w", newline="")
-    csv_writer = csv.writer(csv_file)
-    csv_writer.writerow(
-        [
-            "config",
-            "trace",
-            "epoch",
-            "layer",
-            "power_W",
-            "temp_C",
-            "num_act",
-            "num_rd",
-            "num_wr",
-            "num_ref",
-            "remapped_accesses",
-        ]
-    )
-
-    max_temp_overall = 0.0
-    start_time = time.time()
-
-    print("\nRunning simulation epochs...")
-    # ── Closed-Loop / Open-Loop Epoch Execution Loop ─────────────────
-    for epoch in range(num_epochs):
-        remaps_before = (
-            addr_mapper.total_remapped_accesses
-            if addr_mapper is not None
-            else 0
-        )
-
-        # 1. Run simulation for the epoch duration
-        sim.run_cycles(epoch_cycles)
-
-        remaps_after = (
-            addr_mapper.total_remapped_accesses
-            if addr_mapper is not None
-            else 0
-        )
-
-        epoch_remapped_accesses = remaps_after - remaps_before
-
-        # 2. Extract per-layer power from Ayna (based on active cycle duration)
-        power_per_layer = ayna.get_layer_power(epoch_cycles=epoch_cycles)
-
-        # 3. Step 3D RC thermal network (with base logic die power offload)
-        rc_solver.step(power_per_layer, base_power=getattr(ayna, "base_power_W", 0.0))
-        layer_max_temps = rc_solver.get_layer_max_temperatures()
-        mesh_temps = rc_solver.get_dram_mesh()
-
-        # 4. Closed-Loop Thermal Feedback Write-Back
-        if thermal_feedback_enabled:
-            # Adjust per-layer refresh rate (nREFI scaling)
-            if thermal_ctrl is not None:
-                thermal_ctrl.update_temperatures(layer_max_temps)
-
-            # Update TPAMAP hot-bank address remapping table
-            if addr_mapper is not None:
-                addr_mapper.update_remap_table(mesh_temps)
-                stats = addr_mapper.get_remap_statistics()
-
-                print(
-                    f"  [TPAMAP epoch {epoch}] "
-                    f"rules={stats['active_rules']} "
-                    f"unique_dst={stats['unique_destinations']} "
-                    f"collisions={stats['destination_collisions']} "
-                    f"self_maps={stats['self_mappings']} "
-                    f"into_sources={stats['mapping_into_source']}"
+    with TemporaryDirectory(prefix=".hbm-", dir=output.parent) as temp:
+        tmp_csv = Path(temp) / output.name
+        with EpochDriver(config, trace, repeat=mode == "sustained", interval=interval, limit=limit) as sim, \
+                tmp_csv.open("w", newline="") as result:
+            sim.temperatures(initial)
+            previous = sim.advance(0)
+            writer = csv.DictWriter(result, CSV_COLUMNS)
+            writer.writeheader()
+            for epoch in range(epoch_count):
+                current = sim.advance(epoch_ticks)
+                elapsed_ticks = current["tick"] - previous["tick"]
+                elapsed = elapsed_ticks * seconds_per_tick
+                mesh_W, command_weights, component_W, channel_epochs = allocate_power(
+                    current, previous, elapsed, base_power,
                 )
-                
-        # 5. Record telemetry to CSV
-        for layer_id in range(sim.num_layers):
-            csv_writer.writerow(
-                [
-                    config_name,
-                    trace_name,
-                    epoch,
-                    layer_id,
-                    f"{power_per_layer[layer_id]:.5f}",
-                    f"{layer_max_temps[layer_id]:.3f}",
-                    sim.epoch_act[layer_id],
-                    sim.epoch_rd[layer_id],
-                    sim.epoch_wr[layer_id],
-                    sim.epoch_ref[layer_id],
-                    epoch_remapped_accesses,
-                ]
-            )
+                temps = solver.step(mesh_W, base_power=base_power, dt=elapsed).copy()
+                next_temp = float(temps.max())
+                peak = max(peak, next_temp)
+                if next_temp >= config["warm"]:
+                    above_threshold += elapsed
+                sim.temperatures(temps)
+                latency_hist.update(dict(current["latencies"]))
+                for component, power_W in component_W.items():
+                    powers_J[component] += power_W * elapsed
+                reads, writes = (current[key] - previous[key] for key in ("reads", "writes"))
+                common = {
+                    "config": run_name, "trace": trace.name, "epoch": epoch, "remapped_accesses": 0,
+                    "epoch_end_tick": current["tick"], "epoch_end_s": current["tick"] * seconds_per_tick,
+                    "epoch_duration_s": elapsed, "base_power_W": base_power,
+                    "completed_bytes": (reads + writes) * current["tx_bytes"],
+                    "accepted_requests": current["accepted"] - previous["accepted"],
+                    "completed_reads": reads, "completed_writes": writes,
+                    "power_components_W": json.dumps(component_W, separators=(",", ":")),
+                    "warm_threshold_C": config["warm"],
+                }
+                epoch_stats.append({
+                    "epoch": epoch, "end_tick": current["tick"], "channel_stats": channel_epochs,
+                    "workload_phase": workload_phase(trace_info, current["accepted"] - 1, current["trace_requests"]),
+                })
+                for layer in range(8):
+                    writer.writerow({
+                        **common, "layer": layer, "power_W": mesh_W[layer].sum(), "temp_C": temps[layer].max(),
+                        "num_act": command_weights[0, layer].sum(), "num_rd": command_weights[2, layer].sum(),
+                        "num_wr": command_weights[3, layer].sum(), "num_ref": command_weights[4, layer].sum(),
+                        "region_temps_C": json.dumps(temps[layer].tolist(), separators=(",", ":")),
+                        "region_power_W": json.dumps(mesh_W[layer].tolist(), separators=(",", ":")),
+                    })
+                previous = current
+                if current["done"]:
+                    break
+            if mode == "fixed-work" and not current["done"]:
+                raise RuntimeError(f"Fixed-work replay did not finish and drain within {epoch_count} epochs")
+        completed = current["reads"] + current["writes"]
+        if sum(latency_hist.values()) != completed:
+            raise RuntimeError("Completion histogram does not match completion counters")
+        completed_bytes = completed * current["tx_bytes"]
+        duration = current["tick"] * seconds_per_tick
+        energy_J = sum(powers_J.values())
+        manifest = {
+            "schema": "hbm-thermal-ayna-v1", "config": run_name, "trace": trace.name, "trace_info": trace_info,
+            "revisions": {"project": revision(PROJECT_ROOT), "ramulator": revision(RAMULATOR_ROOT),
+                          "hbm_power": revision(PROJECT_ROOT / "submodules/HBM-Power")},
+            "implementation_sha256": implementation_digest(),
+            "resolved_config": cfg, "timing_ticks": timing, "seconds_per_tick": seconds_per_tick,
+            "mode": mode, "channels": channels, "arrival_interval_ticks": interval,
+            "initial_mesh_C": initial.tolist(), "warmup_ticks": 0,
+            "epochs": len(epoch_stats), "epoch_ticks": epoch_ticks, "measurement_ticks": current["tick"],
+            "duration_s": duration, "activation_calibration": calibration,
+            "ayna_electrical": {key: value for key, value in ayna_stats(controllers(current)[0]).items()
+                                if key.startswith("iDD") or key in ("vDD", "vDDQ")},
+            "ayna_power_config": power, "energy_J": energy_J, "energy_components_J": powers_J,
+            "peak_temp_C": peak, "time_at_or_above_warm_s": above_threshold,
+            "trace_requests": current["trace_requests"], "accepted_requests": current["accepted"],
+            "completed_reads": current["reads"], "completed_writes": current["writes"],
+            "outstanding_requests": current["outstanding"], "completed_bytes": completed_bytes,
+            "completed_GB_s": completed_bytes / duration / 1e9,
+            "energy_per_completed_byte_J": energy_J / completed_bytes if completed_bytes else None,
+            "latency_median_ns": None, "latency_p95_ns": None,
+            "edp_J_s": energy_J * duration if mode == "fixed-work" else None,
+            "epoch_stats": epoch_stats,
+        }
+        for label, quantile in (("latency_median_ns", 50), ("latency_p95_ns", 95)):
+            ticks = percentile_ticks(latency_hist, quantile)
+            manifest[label] = ticks * seconds_per_tick * 1e9 if ticks is not None else None
+        sidecar = output.with_suffix(".manifest.json")
+        staged_sidecar = Path(temp) / sidecar.name
+        write_json(staged_sidecar, manifest)
+        os.replace(tmp_csv, output)
+        os.replace(staged_sidecar, sidecar)
+    print(f"{output}: {completed:,} requests completed, {manifest['completed_GB_s']:.3f} GB/s, peak {peak:.4f} °C")
+    return manifest
 
-        peak_t_epoch = max(layer_max_temps)
-        if peak_t_epoch > max_temp_overall:
-            max_temp_overall = peak_t_epoch
 
-        # Progress reporting
-        if (epoch + 1) % max(1, num_epochs // 10) == 0 or epoch == num_epochs - 1:
-            avg_power = sum(power_per_layer)
-            remap_info = (
-                f" | Remaps: {addr_mapper.total_remapped_accesses}"
-                if addr_mapper is not None
-                else ""
-            )
-            print(
-                f"  [Epoch {epoch+1:4d}/{num_epochs}]  "
-                f"Cycle: {sim.current_cycle:8,}  |  "
-                f"Peak Temp: {peak_t_epoch:5.2f} °C  |  "
-                f"Stack Power: {avg_power:5.2f} W{remap_info}"
-            )
+def add_workload_arguments(parser):
+    parser.add_argument("--mode", choices=("sustained", "fixed-work"))
+    parser.add_argument("--channels", type=int, help="Number of instantiated HBM channels")
+    parser.add_argument("--request-limit", type=int, help="Use at most this many requests per trace")
+    parser.add_argument("--arrival-interval", type=int, help="Offered ticks between requests")
+    parser.add_argument("--hotspot-temp", type=float, help="Initial temperature in layer 0, quadrant 0")
+    parser.add_argument("--adaptive-refresh", action="store_true", default=None)
+    parser.add_argument("--temperature-scheduler", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--activation-scale", type=float)
+    parser.add_argument("--stock-timing", action="store_true", default=None)
+    parser.add_argument("--stock-placement", action="store_true", default=None)
+    parser.add_argument("--base-die-power", type=float)
 
-        # 6. Reset epoch accumulators
-        ayna.reset_epoch_counters()
 
-    csv_file.close()
-    elapsed = time.time() - start_time
-
-    print("\n" + "=" * 65)
-    print("  Simulation Completed Successfully")
-    print("=" * 65)
-    print(f"  Total Simulated Cycles: {sim.current_cycle:,}")
-    print(f"  Wall-Clock Elapsed:     {elapsed:.2f} s ({num_epochs / elapsed:.1f} epochs/s)")
-    print(f"  Peak Junction Temp:     {max_temp_overall:.2f} °C")
-    print(f"  Results Saved To:       {output_csv}")
-    print("=" * 65 + "\n")
+def workload_overrides(args):
+    candidates = {
+        "simulation": {"mode": args.mode, "channels": args.channels, "request_limit": args.request_limit,
+                       "arrival_interval_ticks": args.arrival_interval},
+        "thermal": {"initial_hotspot_C": args.hotspot_temp},
+        "policy": {"temperature_refresh": args.adaptive_refresh,
+                   "temperature_scheduler": args.temperature_scheduler},
+        "dram": {"activation_energy_scale": args.activation_scale, "stock_timing": args.stock_timing,
+                 "stock_placement": args.stock_placement},
+        "power": {"base_die_W": args.base_die_power},
+    }
+    return {section: {key: value for key, value in settings.items() if value is not None}
+            for section, settings in candidates.items() if any(value is not None for value in settings.values())}
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Run HBM Thermal Scheduler simulation with Ramulator 2.1 & Ayna"
-    )
-    parser.add_argument(
-        "--config",
-        type=str,
-        default="configs/config0_baseline.yaml",
-        help="Path to YAML configuration file",
-    )
-    parser.add_argument(
-        "--trace",
-        type=str,
-        default=None,
-        help="Override trace file (e.g. traces/stream.trace)",
-    )
-    parser.add_argument(
-        "--epochs",
-        type=int,
-        default=None,
-        help="Override number of simulation epochs",
-    )
-    parser.add_argument(
-        "--epoch-cycles",
-        type=int,
-        default=None,
-        help="Override cycles per epoch",
-    )
-    parser.add_argument(
-        "--output-csv",
-        type=str,
-        default=None,
-        help="Override output results CSV file",
-    )
-
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--trace")
+    parser.add_argument("--epochs", type=int, help="Maximum epochs; fixed-work runs must finish within it")
+    parser.add_argument("--epoch-cycles", type=int, help="Controller ticks per epoch")
+    parser.add_argument("--output-csv")
+    parser.add_argument("--command-trace", help="Ramulator command CSV prefix for standalone Ayna replay")
+    add_workload_arguments(parser)
     args = parser.parse_args()
-
-    config_path = args.config
-    if not os.path.isabs(config_path):
-        config_path = os.path.join(PROJECT_ROOT, config_path)
-
     run_simulation(
-        config_path=config_path,
-        trace_override=args.trace,
-        epochs_override=args.epochs,
-        epoch_cycles_override=args.epoch_cycles,
-        output_csv_override=args.output_csv,
+        args.config, args.trace, args.epochs, args.epoch_cycles, args.output_csv,
+        config_overrides=workload_overrides(args), command_trace=args.command_trace,
     )
 
 

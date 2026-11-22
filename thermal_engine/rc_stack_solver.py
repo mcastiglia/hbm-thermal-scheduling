@@ -257,6 +257,7 @@ class RCStackSolver3D:
         self,
         power_map: Union[List[float], np.ndarray],
         base_power: float = 0.0,
+        dt: Optional[float] = None,
     ) -> np.ndarray:
         """
         Advance 3D thermal state by dt using implicit Backward-Euler.
@@ -268,11 +269,17 @@ class RCStackSolver3D:
             - 1D array of shape (8,): power in Watts per layer (distributed evenly across 4 BGs).
             - 1D array of shape (36,): full node power vector [P_base_bg0..3, P_l0_bg0..3, ...].
         base_power: Power in Watts for the base logic die (distributed across 4 quadrants).
+        dt: Measured duration in seconds for this step, including partial final epochs.
 
         Returns:
         --------
         2D numpy array of shape (8, 4) of DRAM layer temperatures in °C.
         """
+        if dt is not None and dt != self.dt:
+            if not np.isfinite(dt) or dt <= 0:
+                raise ValueError("Thermal step duration must be finite and positive")
+            self.dt = dt
+            self._build_matrices()
         power_arr = np.asarray(power_map, dtype=np.float64)
         P = np.zeros(self.total_nodes, dtype=np.float64)
 

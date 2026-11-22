@@ -1,0 +1,58 @@
+#!/bin/bash
+#SBATCH --job-name=hbm-thermal-study
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=18
+#SBATCH --mem=16G
+#SBATCH --time=04:00:00
+#SBATCH --output=hbm-thermal-study-%j.log
+
+# Submit from the repository root after building the native driver.
+set -euo pipefail
+cd "${SLURM_SUBMIT_DIR:?Submit this file with sbatch from the repository root}"
+
+python_bin=${PYTHON:-build/venv/bin/python}
+if [[ -z ${PYTHON:-} && ! -x $python_bin ]]; then
+    python_bin=python3
+fi
+workers=${SLURM_CPUS_PER_TASK:-1}
+output="results/thermal_study_${SLURM_JOB_ID:?}"
+seed=${TRACE_SEED:-1}
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+
+trace_count=100000
+sustained_epochs=250
+sustained_ticks=400000
+fixed_requests=50000
+fixed_epochs=100
+fixed_ticks=100000
+case "${1:-}" in
+    '') ;;
+    --smoke)
+        trace_count=250
+        sustained_epochs=2
+        sustained_ticks=1000
+        fixed_requests=100
+        fixed_epochs=20
+        fixed_ticks=1000
+        ;;
+    *)
+        printf 'Usage: sbatch scripts/run_thermal_study.slurm [--smoke]\n' >&2
+        exit 2
+        ;;
+esac
+
+"$python_bin" -u scripts/gen_traces.py --seed "$seed" --count "$trace_count" --outdir "$output/traces"
+traces=("$output/traces/stream.trace" "$output/traces/gups.trace" "$output/traces/llm_kvcache.trace")
+common=(--jobs "$workers" --hotspot-temp 78 --traces "${traces[@]}")
+
+# Matched physical duration for temperature and sustained-bandwidth comparisons.
+"$python_bin" -u scripts/run_ablation.py "${common[@]}" --mode sustained \
+    --epochs "$sustained_epochs" --epoch-cycles "$sustained_ticks" --output "$output/sustained.csv"
+"$python_bin" -u scripts/plot_results.py "$output/sustained.csv" --output-dir "$output/sustained"
+
+# Matched completed work for tail latency, energy per byte, and EDP.
+"$python_bin" -u scripts/run_ablation.py "${common[@]}" --mode fixed-work \
+    --request-limit "$fixed_requests" --epochs "$fixed_epochs" --epoch-cycles "$fixed_ticks" \
+    --output "$output/fixed_work.csv"
+"$python_bin" -u scripts/plot_results.py "$output/fixed_work.csv" --output-dir "$output/fixed_work"

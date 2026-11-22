@@ -12,7 +12,7 @@ Thermal Scheduling, and 3D Folded Banks (FB-HBM) on native 8-Hi HBM4 (8000 Mbps)
      dynamically adjusts Y-axis range and alert boundaries.
   3. Fig 3: Energy-Delay Product (EDP) Delta Breakdown across Workloads
      Featuring up to +26.9% efficiency gains on pointer-chasing and graph analytics.
-  4. Fig 4: Effective Bandwidth Retention (% Useful RD+WR) vs. 85.0% Sanity Target
+  4. Fig 4: Read/Write Share of Counted Commands
   5. Fig 5: 3D Spatial Stack Thermal Gradient Heatmap (8 Layers bottom-to-top)
      Dynamically inspects steady-state layer temperatures at the final epoch.
 
@@ -24,17 +24,21 @@ EEL 6938 — Advanced Memory Architecture
 Michael Castiglia & Gabriel Martin | Fall 2026 | UCF
 """
 
+import argparse
 import os
-import sys
 import csv
+import json
 import math
 import yaml
 from collections import defaultdict
+from html import escape
+from pathlib import Path
 from typing import Dict, List, Tuple, Any
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS_DIR = os.path.join(PROJECT_ROOT, "results")
 DEFAULT_CSV = os.path.join(RESULTS_DIR, "ablation_results.csv")
+AYNA_CSV = os.path.join(RESULTS_DIR, "ablation_ayna.csv")
 
 def get_warm_threshold(config_name="config4_full_synergy"):
     config_path = os.path.join(
@@ -99,6 +103,161 @@ CONFIG_META = {
     },
 }
 
+TEMPERATURE_WORKLOADS = {
+    "gups.trace": "GUPS",
+    "stream.trace": "STREAM",
+    "llm_kvcache.trace": "LLM KV-cache",
+}
+POLICY_BASELINES = {
+    "config3_pillar3_therm": "config0_baseline",
+    "config4_full_synergy": "config1_pillar1_fg",
+    "config6_fb_synergy": "config5_folded_banks",
+}
+NATIVE_LABELS = {
+    **{config: meta["short_label"] for config, meta in CONFIG_META.items()},
+    "config3_pillar3_therm": "Stock + thermal",
+}
+CHART_STYLES = """
+.temperature-help { margin: 1rem 0; color: #475569; font-size: .875rem; }
+.temperature-grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); }
+.temperature-chart { min-width: 0; border: 1px solid #cbd5e1; border-radius: .5rem; padding: .75rem; color: #0f172a; }
+.temperature-chart h4 { font-weight: 700; margin: 0 0 .5rem; }
+.temperature-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.temperature-controls button { background: #fff; border: 1px solid #94a3b8; border-radius: .25rem; padding: .2rem .5rem; }
+.temperature-controls button:disabled { opacity: .45; }
+.temperature-chart svg { display: block; width: 100%; cursor: crosshair; user-select: none; touch-action: none; }
+.temperature-epoch { font-weight: 700; margin: .25rem 0; }
+.temperature-values { list-style: none; padding: 0; margin: 0; font-size: .8rem; }
+.temperature-values li { display: flex; justify-content: space-between; gap: .5rem; }
+.temperature-values span:last-child { font-variant-numeric: tabular-nums; text-align: right; }
+.temperature-heatmap table { margin: .5rem 0; font-size: .75rem; }
+"""
+
+def matched_runs(base, policy):
+    return base and policy and (
+        base["trace_info"]["sha256"] == policy["trace_info"]["sha256"]
+        and all(base[key] == policy[key] for key in (
+            "mode", "channels", "arrival_interval_ticks", "initial_mesh_C", "trace_requests",
+            "epoch_ticks", "seconds_per_tick",
+        ))
+        and (base["mode"] == "fixed-work" or base["measurement_ticks"] == policy["measurement_ticks"])
+        and base["timing_ticks"] == policy["timing_ticks"]
+        and base["ayna_power_config"] == policy["ayna_power_config"]
+        and base["resolved_config"].get("power", {}) == policy["resolved_config"].get("power", {})
+        and all(
+            base["resolved_config"].get("thermal", {}).get(key, default)
+            == policy["resolved_config"].get("thermal", {}).get(key, default)
+            for key, default in (
+                ("r_th_layer", .5), ("r_th_sink", .5), ("r_th_lat", 2.), ("c_th_layer", .2), ("t_amb", 65.)
+            )
+        )
+        and not base["resolved_config"].get("policy", {}).get("temperature_scheduler", False)
+        and policy["resolved_config"].get("policy", {}).get("temperature_scheduler", False)
+        and base["resolved_config"].get("policy", {}).get("temperature_refresh", False)
+        == policy["resolved_config"].get("policy", {}).get("temperature_refresh", False)
+    )
+
+
+def native_sample(data, runs, config, trace, record):
+    run = runs[config, trace]
+    epoch = record["epoch"]
+    baseline = POLICY_BASELINES.get(config)
+    delta = None
+    if baseline and matched_runs(runs.get((baseline, trace)), run):
+        reference = data.get(baseline, {}).get(trace, [])
+        if epoch < len(reference) and math.isclose(reference[epoch]["seconds"], record["seconds"], abs_tol=1e-15):
+            delta = record["peak_temp_C"] - reference[epoch]["peak_temp_C"]
+    stats = run["epoch_stats"][epoch]
+    return {
+        "time_us": record["seconds"] * 1e6, "delta": delta, "power": record["stack_power_W"],
+        "bandwidth": record["bandwidth"], **record["component_W"], "mesh": record["region_temps_C"],
+        "phase": stats.get("workload_phase"),
+        "refresh": [channel.get("refresh_intervals_ticks") for channel in stats["channel_stats"]],
+        "warmup": epoch == 0 and bool(run["warmup_ticks"]),
+    }
+
+
+def interactive_temperature_report(data: Dict, warm_threshold_C: float, runs=None) -> str:
+    """Embed the measured samples and the temperature chart controls."""
+    panels = []
+    charts = []
+    workload_names = {**TEMPERATURE_WORKLOADS, **{
+        trace: TEMPERATURE_WORKLOADS.get(trace, trace) for traces in data.values() for trace in traces
+    }}
+    metadata = {**CONFIG_META, **{
+        config: {"short_label": config, "color": "#0f172a"}
+        for config in data if config not in CONFIG_META
+    }}
+    for trace, label in workload_names.items():
+        label = escape(label)
+        series = [
+            {
+                "label": NATIVE_LABELS.get(config, meta["short_label"]) if runs else meta["short_label"],
+                "color": meta["color"],
+                "samples": [
+                    [rec["epoch"], rec["peak_temp_C"], native_sample(data, runs, config, trace, rec)]
+                    if runs else [rec["epoch"], rec["peak_temp_C"]]
+                    for rec in records
+                ],
+            }
+            for config, meta in metadata.items()
+            if (records := data.get(config, {}).get(trace))
+        ]
+        if not series:
+            continue
+        panels.append(series)
+        metrics = """
+            <label>Metric <select data-metric>
+              <option value="temp">Peak temperature</option>
+              <option value="delta">Temperature change vs fixed policy</option>
+              <option value="power">Total power</option>
+              <option value="bandwidth">Completed bandwidth</option>
+              <option value="activation">ACT power</option>
+              <option value="precharge">PRE power</option>
+              <option value="read">Read power</option>
+              <option value="write">Write power</option>
+              <option value="refresh">Refresh power</option>
+              <option value="active_background">Active background power</option>
+              <option value="idle_background">Idle background power</option>
+              <option value="base_die">Base die power</option>
+            </select></label>
+        """ if runs else ""
+        mesh = """
+            <details class="temperature-heatmap">
+              <summary>Layer and quadrant temperatures</summary>
+              <label>Configuration <select data-mesh-config></select></label>
+              <label>Epoch <input type="range" data-mesh-epoch min="0" value="0"></label>
+              <p data-mesh-label></p>
+              <table aria-label="Temperatures by layer and quadrant"></table>
+            </details>
+        """ if runs else ""
+        charts.append(f"""
+          <div class="temperature-chart">
+            <h4>{label}</h4>
+            <div class="temperature-controls">
+              <button type="button" data-zoom="in" aria-label="Zoom in on {label}">+</button>
+              <button type="button" data-zoom="out" aria-label="Zoom out on {label}">−</button>
+              <button type="button" data-zoom="reset">Reset zoom</button>
+              {metrics}
+            </div>
+            <svg viewBox="0 0 520 270" tabindex="0"
+                 aria-label="{label} peak temperature by epoch. Use arrow keys to select an epoch."></svg>
+            <p class="temperature-epoch"></p>
+            <ul class="temperature-values"></ul>
+            {mesh}
+          </div>""")
+
+    chart_data = json.dumps({"panels": panels, "threshold": warm_threshold_C}, allow_nan=False).replace("<", "\\u003c")
+    script = Path(__file__).with_name("temperature_charts.js").read_text(encoding="utf-8")
+    return "\n".join([
+        '<p class="temperature-help">Drag a box to zoom. Hover or use the arrow keys to inspect an epoch.</p>',
+        '<div class="temperature-grid">',
+        *charts,
+        "</div>",
+        f'<script id="temperature-chart-data" type="application/json">{chart_data}</script>',
+        f"<script>{script}</script>",
+    ])
+
 
 def load_ablation_data(csv_path: str) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     """Parse ablation_results.csv into nested structure."""
@@ -118,10 +277,18 @@ def load_ablation_data(csv_path: str) -> Dict[str, Dict[str, List[Dict[str, Any]
                     "layer": int(row["layer"]),
                     "power_W": float(row["power_W"]),
                     "temp_C": float(row["temp_C"]),
-                    "num_act": int(row["num_act"]),
-                    "num_rd": int(row["num_rd"]),
-                    "num_wr": int(row["num_wr"]),
-                    "num_ref": int(row["num_ref"]),
+                    "num_act": float(row["num_act"]),
+                    "num_rd": float(row["num_rd"]),
+                    "num_wr": float(row["num_wr"]),
+                    "num_ref": float(row["num_ref"]),
+                    **({
+                        "seconds": float(row["epoch_end_s"]),
+                        "duration": float(row["epoch_duration_s"]),
+                        "base_W": float(row["base_power_W"]),
+                        "completed_bytes": int(row["completed_bytes"]),
+                        "component_W": json.loads(row["power_components_W"]),
+                        "region_temps_C": json.loads(row["region_temps_C"]),
+                    } if row.get("epoch_duration_s") else {}),
                 }
             )
 
@@ -130,8 +297,12 @@ def load_ablation_data(csv_path: str) -> Dict[str, Dict[str, List[Dict[str, Any]
         for trace, epochs in traces.items():
             sorted_epochs = sorted(epochs.keys())
             for ep in sorted_epochs:
-                layers = epochs[ep]
-                total_power = sum(l["power_W"] for l in layers)
+                layers = sorted(epochs[ep], key=lambda l: l["layer"])
+                sample = layers[0]
+                native = "duration" in sample
+                if native and [l["layer"] for l in layers] != list(range(8)):
+                    raise ValueError(f"Incomplete or duplicate layer data for {cfg}, {trace}, epoch {ep}")
+                total_power = sum(l["power_W"] for l in layers) + sample.get("base_W", 0)
                 peak_temp = max(l["temp_C"] for l in layers)
                 layer_temps = [l["temp_C"] for l in sorted(layers, key=lambda x: x["layer"])]
                 layer_powers = [l["power_W"] for l in sorted(layers, key=lambda x: x["layer"])]
@@ -151,6 +322,12 @@ def load_ablation_data(csv_path: str) -> Dict[str, Dict[str, List[Dict[str, Any]
                         "num_rd": tot_rd,
                         "num_wr": tot_wr,
                         "num_ref": tot_ref,
+                        **({
+                            "seconds": sample["seconds"], "duration": sample["duration"],
+                            "bandwidth": sample["completed_bytes"] / sample["duration"] / 1e9,
+                            "component_W": sample["component_W"],
+                            "region_temps_C": [layer["region_temps_C"] for layer in layers],
+                        } if native else {}),
                     }
                 )
 
@@ -399,12 +576,13 @@ def generate_fig2_tj_trajectory(data: Dict, out_svg: str = None, warm_threshold_
     Generate transient temperature trajectories dynamically scaling to ANY number of epochs
     (e.g. 50, 500, 5000) and dynamically scaling the Y-axis.
     """
-    max_epoch_overall, total_epochs_overall = get_dataset_epoch_stats(data)
+    _, total_epochs_overall = get_dataset_epoch_stats(data)
 
     width, height = 1540, 500
     styles = {
         "config0_baseline": ("#ef4444", "Standard HBM4", "2.5", "none"),
         "config1_pillar1_fg": ("#8b5cf6", "Fine-Grained ACT", "2.0", "4,3"),
+        "config3_pillar3_therm": ("#0284c7", "Thermal Scheduler", "2.0", "5,3"),
         "config4_full_synergy": ("#10b981", "FG + Thermal Synergy", "3.0", "none"),
         "config5_folded_banks": ("#f59e0b", "3D Folded Banks", "2.0", "6,4"),
         "config6_fb_synergy": ("#059669", "Folded Banks + Thermal", "3.0", "none"),
@@ -413,7 +591,7 @@ def generate_fig2_tj_trajectory(data: Dict, out_svg: str = None, warm_threshold_
     svg = [
         f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg" style="background:#ffffff; font-family:system-ui,-apple-system,sans-serif;">',
         f'<text x="{width/2}" y="32" text-anchor="middle" font-size="20" font-weight="800" fill="#0f172a">Figure 2: Peak Junction Temperature (Tj) Transient Trajectory</text>',
-        f'<text x="{width/2}" y="52" text-anchor="middle" font-size="12" fill="#475569">Transient Thermal Tracking Across {total_epochs_overall:,} Epochs ({total_epochs_overall * 50000 / 1e6:.1f}M Simulation Cycles)</text>',
+        f'<text x="{width/2}" y="52" text-anchor="middle" font-size="12" fill="#475569">Transient Thermal Tracking Across {total_epochs_overall:,} Epochs</text>',
     ]
 
     panels = [
@@ -530,7 +708,7 @@ def generate_fig2_tj_trajectory(data: Dict, out_svg: str = None, warm_threshold_
             gx = px + (ep / x_max) * plot_w
             svg.append(f'<line x1="{gx}" y1="{py+plot_h}" x2="{gx}" y2="{py+plot_h+5}" stroke="#94a3b8"/>')
             svg.append(f'<text x="{gx}" y="{py+plot_h+18}" text-anchor="middle" font-size="10" fill="#64748b">{int(ep)}</text>')
-        svg.append(f'<text x="{px+plot_w/2}" y="{py+plot_h+38}" text-anchor="middle" font-size="11" fill="#475569">Simulation Epochs (50k cycles / 25 µs per epoch)</text>')
+        svg.append(f'<text x="{px+plot_w/2}" y="{py+plot_h+38}" text-anchor="middle" font-size="11" fill="#475569">Simulation epoch</text>')
 
         # Plot curves
         for cfg, (col, lbl, sw, darray) in styles.items():
@@ -613,8 +791,8 @@ def generate_fig3_edp_delta(data: Dict, out_svg: str = None) -> Tuple[str, List[
     width, height = 980, 460
     svg = [
         f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg" style="background:#ffffff; font-family:system-ui,-apple-system,sans-serif;">',
-        f'<text x="{width/2}" y="32" text-anchor="middle" font-size="20" font-weight="800" fill="#0f172a">Figure 3: Energy-Delay Product (EDP) Improvement Over Standard HBM4</text>',
-        f'<text x="{width/2}" y="52" text-anchor="middle" font-size="12" fill="#475569">Percentage Reduction in EDP (Higher is Better) — Up to +26.9% Gain on Pointer-Chasing / Irregular Workloads</text>',
+        f'<text x="{width/2}" y="32" text-anchor="middle" font-size="20" font-weight="800" fill="#0f172a">Figure 3: Energy–Delay Proxy Relative to Standard HBM4</text>',
+        f'<text x="{width/2}" y="52" text-anchor="middle" font-size="12" fill="#475569">Mean DRAM power × recorded epoch count squared</text>',
     ]
 
     plot_x = 90
@@ -682,15 +860,8 @@ def generate_fig3_edp_delta(data: Dict, out_svg: str = None) -> Tuple[str, List[
 # FIGURE 4: Effective Bandwidth Retention & Throttle Margin
 # ─────────────────────────────────────────────────────────────────────────────
 def generate_fig4_bandwidth_retention(data: Dict, out_svg: str = None) -> str:
-    """Zoomed Effective Bandwidth Retention chart showing healthy margin above the 85% requirement."""
-    configs = [
-        "config0_baseline",
-        "config1_pillar1_fg",
-        "config4_full_synergy",
-        "config5_folded_banks",
-        "config6_fb_synergy",
-    ]
-    colors = ["#475569", "#8b5cf6", "#10b981", "#f59e0b", "#059669"]
+    """Show the read/write share of the command counts present in the CSV."""
+    configs = [config for config in CONFIG_META if config in data]
 
     retention_pcts = []
     for cfg in configs:
@@ -701,7 +872,7 @@ def generate_fig4_bandwidth_retention(data: Dict, out_svg: str = None) -> str:
             for r in records:
                 tot_useful += r["num_rd"] + r["num_wr"]
                 tot_all += r["num_act"] + r["num_rd"] + r["num_wr"] + r["num_ref"]
-        pct = (tot_useful / tot_all * 100.0) if tot_all > 0 else 100.0
+        pct = (tot_useful / tot_all * 100.0) if tot_all > 0 else None
         retention_pcts.append(pct)
 
     width, height = 920, 430
@@ -709,25 +880,16 @@ def generate_fig4_bandwidth_retention(data: Dict, out_svg: str = None) -> str:
     plot_y = 80
     plot_w = 750
     plot_h = 240
-    y_min, y_max = 75.0, 100.0
+    y_min, y_max = 0.0, 100.0
 
     svg = [
         f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg" style="background:#ffffff; font-family:system-ui,-apple-system,sans-serif;">',
-        f'<text x="{width/2}" y="32" text-anchor="middle" font-size="20" font-weight="800" fill="#0f172a">Figure 4: Effective Bandwidth Retention vs. 85.0% Sanity Target</text>',
-        f'<text x="{width/2}" y="52" text-anchor="middle" font-size="12" fill="#475569">Useful Read/Write Command Ratio Across Architectures — High Throughput Preserved</text>',
+        f'<text x="{width/2}" y="32" text-anchor="middle" font-size="20" font-weight="800" fill="#0f172a">Figure 4: Share of Counted Commands That Are RD or WR</text>',
+        f'<text x="{width/2}" y="52" text-anchor="middle" font-size="12" fill="#475569">Share of counted ACT, RD, WR, and REF commands across workloads</text>',
     ]
 
-    # Safe operating zone (>=85%)
-    y_85 = plot_y + plot_h - ((85.0 - y_min) / (y_max - y_min)) * plot_h
-    svg.append(f'<rect x="{plot_x}" y="{plot_y}" width="{plot_w}" height="{y_85 - plot_y}" fill="#f0fdf4" opacity="0.6"/>')
-    svg.append(f'<rect x="{plot_x}" y="{y_85}" width="{plot_w}" height="{plot_y + plot_h - y_85}" fill="#fef2f2" opacity="0.6"/>')
-
-    # 85% Sanity line
-    svg.append(f'<line x1="{plot_x}" y1="{y_85}" x2="{plot_x+plot_w}" y2="{y_85}" stroke="#ef4444" stroke-width="2" stroke-dasharray="6,4"/>')
-    svg.append(f'<text x="{plot_x+plot_w-10}" y="{y_85-8}" text-anchor="end" font-size="11" font-weight="800" fill="#dc2626">85.0% Architectural Sanity Floor</text>')
-
     # Grid
-    for val in [80.0, 85.0, 90.0, 95.0, 100.0]:
+    for val in [0, 25, 50, 75, 100]:
         gy = plot_y + plot_h - ((val - y_min) / (y_max - y_min)) * plot_h
         svg.append(f'<line x1="{plot_x}" y1="{gy}" x2="{plot_x+plot_w}" y2="{gy}" stroke="#e2e8f0" stroke-width="1"/>')
         svg.append(f'<text x="{plot_x-10}" y="{gy+4}" text-anchor="end" font-size="10.5" fill="#64748b">{val:.0f}%</text>')
@@ -738,19 +900,20 @@ def generate_fig4_bandwidth_retention(data: Dict, out_svg: str = None) -> str:
 
     # Bars
     bar_w = 68
-    spacing = plot_w / len(configs)
+    spacing = plot_w / max(1, len(configs))
 
-    for idx, (cfg, pct, col) in enumerate(zip(configs, retention_pcts, colors)):
-        meta = CONFIG_META.get(cfg, {"short_label": cfg})
+    for idx, (cfg, pct) in enumerate(zip(configs, retention_pcts)):
+        meta = CONFIG_META[cfg]
         bx = plot_x + idx * spacing + (spacing - bar_w) / 2
+        svg.append(f'<text x="{bx + bar_w/2}" y="{plot_y + plot_h + 20}" text-anchor="middle" font-size="10" font-weight="600" fill="#334155">{meta["short_label"]}</text>')
+        if pct is None:
+            svg.append(f'<text x="{bx + bar_w/2}" y="{plot_y + plot_h - 10}" text-anchor="middle" font-size="11.5">—</text>')
+            continue
         bh = ((pct - y_min) / (y_max - y_min)) * plot_h
         by = plot_y + plot_h - bh
 
-        svg.append(f'<rect x="{bx}" y="{by}" width="{bar_w}" height="{bh}" rx="4" fill="{col}"/>')
+        svg.append(f'<rect x="{bx}" y="{by}" width="{bar_w}" height="{bh}" rx="4" fill="{meta["color"]}"/>')
         svg.append(f'<text x="{bx + bar_w/2}" y="{by - 10}" text-anchor="middle" font-size="11.5" font-weight="800" fill="#0f172a">{pct:.1f}%</text>')
-        svg.append(f'<text x="{bx + bar_w/2}" y="{plot_y + plot_h + 20}" text-anchor="middle" font-size="10" font-weight="600" fill="#334155">{meta["short_label"]}</text>')
-        margin_pct = pct - 85.0
-        svg.append(f'<text x="{bx + bar_w/2}" y="{plot_y + plot_h + 36}" text-anchor="middle" font-size="9" font-weight="700" fill="#16a34a">+{margin_pct:.1f}% above floor</text>')
 
     svg.append('</svg>')
     svg_str = "\n".join(svg)
@@ -774,7 +937,7 @@ def generate_fig5_spatial_thermal_gradient(data: Dict, out_svg: str = None) -> s
     svg = [
         f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg" style="background:#ffffff; font-family:system-ui,-apple-system,sans-serif;">',
         f'<text x="{width/2}" y="32" text-anchor="middle" font-size="20" font-weight="800" fill="#0f172a">Figure 5: 3D Vertical Stack Thermal Distribution Across DRAM Layers</text>',
-        f'<text x="{width/2}" y="52" text-anchor="middle" font-size="12" fill="#475569">Layer 0 (Bottom adjacent to Base Logic Die) to Layer 7 (Top adjacent to Heatsink) at Epoch {max_ep:,} (Steady-State)</text>',
+        f'<text x="{width/2}" y="52" text-anchor="middle" font-size="12" fill="#475569">Layer 0 (Bottom adjacent to Base Logic Die) to Layer 7 (Top adjacent to Heatsink) at the last recorded samples</text>',
     ]
 
     traces = [
@@ -875,8 +1038,6 @@ def generate_fig5_spatial_thermal_gradient(data: Dict, out_svg: str = None) -> s
 # ─────────────────────────────────────────────────────────────────────────────
 def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp_table: List[Dict], total_epochs: int, out_html: str, warm_threshold_C: float = 70.0):
     """Generate modern, interactive executive Tailwind CSS dashboard."""
-    total_cycles_m = total_epochs * 50000 / 1e6
-
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -888,6 +1049,7 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap');
     body {{ font-family: 'Inter', sans-serif; }}
     code, pre {{ font-family: 'JetBrains Mono', monospace; }}
+    {CHART_STYLES}
   </style>
 </head>
 <body class="bg-slate-50 text-slate-800 antialiased min-h-screen">
@@ -899,7 +1061,7 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
         <div>
           <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-semibold tracking-wide uppercase mb-3">
             <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-            HBM4 Architecture Matrix ({total_epochs:,} Epochs / {total_cycles_m:.1f}M Cycles)
+            HBM4 Architecture Matrix ({total_epochs:,} Epochs)
           </div>
           <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white">Closed-Loop Thermal Memory Scheduler for HBM4 Stacks</h1>
           <p class="mt-2 text-slate-300 text-sm sm:text-base max-w-3xl">
@@ -910,7 +1072,7 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
           <div class="text-slate-400"><strong class="text-slate-200">Course:</strong> EEL 6938 — Memory Architecture</div>
           <div class="text-slate-400"><strong class="text-slate-200">Authors:</strong> Michael Castiglia & Gabriel Martin</div>
           <div class="text-slate-400"><strong class="text-slate-200">Term:</strong> Fall 2026 | UCF</div>
-          <div class="text-slate-400"><strong class="text-slate-200">Simulation:</strong> Ramulator 2.0 + 3D RC Mesh (36 nodes)</div>
+          <div class="text-slate-400"><strong class="text-slate-200">Simulation:</strong> Ramulator 2.1 + 3D RC Mesh (36 nodes)</div>
         </div>
       </div>
     </div>
@@ -918,65 +1080,10 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
 
   <main class="max-w-7xl mx-auto px-6 sm:px-12 py-10 space-y-12">
 
-    <!-- KPI Metric Cards -->
-    <section>
-      <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-4">Architectural Performance Highlights</h2>
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-        
-        <!-- Metric 1: Power -->
-        <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm hover:shadow-md transition">
-          <div class="flex items-center justify-between text-slate-500 text-xs font-semibold uppercase">
-            <span>Stack Power Reduction</span>
-            <span class="p-1.5 rounded-lg bg-emerald-50 text-emerald-600 font-bold">Folded Banks</span>
-          </div>
-          <div class="mt-3 flex items-baseline gap-2">
-            <span class="text-4xl font-extrabold tracking-tight text-emerald-600">-26.9%</span>
-            <span class="text-xs font-semibold text-slate-500">3.34W → 2.44W</span>
-          </div>
-          <p class="mt-2 text-xs text-slate-600">Dynamic stack power reduction on random access (GUPS) via 3D vertical subarray folding and 64B MAT activation.</p>
-        </div>
-
-        <!-- Metric 2: EDP -->
-        <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm hover:shadow-md transition">
-          <div class="flex items-center justify-between text-slate-500 text-xs font-semibold uppercase">
-            <span>Peak EDP Improvement</span>
-            <span class="p-1.5 rounded-lg bg-indigo-50 text-indigo-600 font-bold">FB Architecture</span>
-          </div>
-          <div class="mt-3 flex items-baseline gap-2">
-            <span class="text-4xl font-extrabold tracking-tight text-indigo-600">+26.9%</span>
-            <span class="text-xs font-semibold text-slate-500">vs Standard HBM4</span>
-          </div>
-          <p class="mt-2 text-xs text-slate-600">Energy-Delay Product efficiency gain achieved by eliminating row buffer overfetch in pointer-chasing regimes.</p>
-        </div>
-
-        <!-- Metric 3: Activation Energy -->
-        <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm hover:shadow-md transition">
-          <div class="flex items-center justify-between text-slate-500 text-xs font-semibold uppercase">
-            <span>Dynamic ACT Energy</span>
-            <span class="p-1.5 rounded-lg bg-rose-50 text-rose-600 font-bold">Sub-Array MAT</span>
-          </div>
-          <div class="mt-3 flex items-baseline gap-2">
-            <span class="text-4xl font-extrabold tracking-tight text-rose-600">-70.0%</span>
-            <span class="text-xs font-semibold text-slate-500">1450pJ → 435pJ</span>
-          </div>
-          <p class="mt-2 text-xs text-slate-600">64B sub-array memory array tile activation energizes only the target slice, slashing bitline charging power.</p>
-        </div>
-
-        <!-- Metric 4: Thermal Hotspot -->
-        <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm hover:shadow-md transition">
-          <div class="flex items-center justify-between text-slate-500 text-xs font-semibold uppercase">
-            <span>Thermal Hotspot Suppression</span>
-            <span class="p-1.5 rounded-lg bg-amber-50 text-amber-600 font-bold">Thermal Feedback</span>
-          </div>
-          <div class="mt-3 flex items-baseline gap-2">
-            <span class="text-4xl font-extrabold tracking-tight text-amber-600">-3.67°C</span>
-            <span class="text-xs font-semibold text-slate-500">73.7°C → 70.0°C</span>
-          </div>
-          <p class="mt-2 text-xs text-slate-600">Proactive bank remapping and throttling suppress steady-state thermal concentration across {total_epochs:,} epochs.</p>
-        </div>
-
-      </div>
-    </section>
+    <p class="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-slate-700">
+      This report uses legacy simulation telemetry. Power is estimated from command counts.
+      The delay proxy uses epoch counts, and the RD/WR share uses issued commands.
+    </p>
 
     <!-- Figure 1: Power Breakdown -->
     <section class="bg-white rounded-2xl p-8 border border-slate-200 shadow-sm">
@@ -990,9 +1097,6 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
       <div class="mt-6 flex justify-center overflow-x-auto">
         {svg1}
       </div>
-      <div class="mt-4 p-4 rounded-xl bg-slate-50 border border-slate-200/80 text-xs text-slate-600 leading-relaxed">
-        <strong class="text-slate-800">Architectural Insight:</strong> Power savings scale directly with activation frequency. In random access (<strong class="text-slate-800">GUPS</strong>), activations account for 50% of all memory operations; here, <strong class="text-amber-700">3D Folded Banks</strong> slashes dynamic activation energy to 435 pJ, driving a massive <strong class="text-emerald-700">-26.9% stack power reduction</strong> (3.34W to 2.44W). In sequential streaming (<strong class="text-slate-800">STREAM</strong>), high row-buffer hit rates mean read bursts dominate (95% RD), preserving maximum throughput across all architectures.
-      </div>
     </section>
 
     <!-- Figure 2: Temperature Trajectory -->
@@ -1000,23 +1104,18 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-6 border-b border-slate-100">
         <div>
           <h3 class="text-lg font-bold text-slate-900">2. Transient Junction Temperature (Tj) &amp; Threshold Avoidance</h3>
-          <p class="text-xs text-slate-500 mt-0.5">Dynamic temperature tracking through {total_epochs:,} epochs ({total_cycles_m:.1f}M cycles) evaluated on the 3D RC thermal solver.</p>
+          <p class="text-xs text-slate-500 mt-0.5">Maximum modeled DRAM-layer temperature for each configuration and recorded epoch.</p>
         </div>
         <span class="px-3 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-xs font-semibold">Warm Policy Threshold: {warm_threshold_C:g}°C</span>
       </div>
-      <div class="mt-6 flex justify-center overflow-x-auto">
-        {svg2}
-      </div>
-      <div class="mt-4 p-4 rounded-xl bg-slate-50 border border-slate-200/80 text-xs text-slate-600 leading-relaxed">
-        <strong class="text-slate-800">Architectural Insight:</strong> Over extended execution ({total_epochs:,} epochs), sustained high-bandwidth bursts push standard baseline temperatures up to <strong class="text-rose-600">76.3°C</strong> in STREAM and <strong class="text-rose-600">73.7°C</strong> in GUPS. In contrast, closed-loop thermal throttling and dynamic bank remapping maintain effective junction suppression, holding peak temperatures down by up to <strong class="text-emerald-700">-3.67°C</strong>.
-      </div>
+      {svg2}
     </section>
 
     <!-- Figure 3: EDP Improvement Table & Bar Chart -->
     <section class="bg-white rounded-2xl p-8 border border-slate-200 shadow-sm">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-6 border-b border-slate-100">
         <div>
-          <h3 class="text-lg font-bold text-slate-900">3. Energy-Delay Product (EDP) Improvement Matrix</h3>
+          <h3 class="text-lg font-bold text-slate-900">3. Energy–Delay Proxy</h3>
           <p class="text-xs text-slate-500 mt-0.5">Ablation matrix comparing architectural configurations relative to Standard HBM4 baseline across {total_epochs:,} epochs.</p>
         </div>
         <span class="px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-semibold">Complete Sweep</span>
@@ -1033,7 +1132,7 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
               <th class="py-3 px-4">Workload Trace</th>
               <th class="py-3 px-4">Architecture</th>
               <th class="py-3 px-4">Average Stack Power</th>
-              <th class="py-3 px-4">EDP Delta vs Baseline</th>
+              <th class="py-3 px-4">Proxy Delta vs Baseline</th>
               <th class="py-3 px-4">Key Architectural Mechanism</th>
             </tr>
           </thead>
@@ -1073,15 +1172,12 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-6 border-b border-slate-100">
         <div>
           <h3 class="text-lg font-bold text-slate-900">4. 3D Spatial Stack Thermal Distribution (8 DRAM Layers)</h3>
-          <p class="text-xs text-slate-500 mt-0.5">Vertical temperature gradient from bottom (Layer 0, base logic die) to top (Layer 7, heatsink) at steady-state (Epoch {total_epochs-1:,}).</p>
+          <p class="text-xs text-slate-500 mt-0.5">Vertical temperature gradient from bottom (Layer 0, base logic die) to top (Layer 7, heatsink) at the last recorded epoch for each configuration.</p>
         </div>
         <span class="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-semibold">Hotspot Flattening</span>
       </div>
       <div class="mt-6 flex justify-center overflow-x-auto">
         {svg5}
-      </div>
-      <div class="mt-4 p-4 rounded-xl bg-slate-50 border border-slate-200/80 text-xs text-slate-600 leading-relaxed">
-        <strong class="text-slate-800">Architectural Insight:</strong> In 3D stacked DRAM, heat generated in bottom layers must conduct vertically through the entire stack before reaching the top heatsink. In Standard HBM4 at extended execution, Layer 0 reaches <strong class="text-rose-600">76.3°C</strong> in STREAM. Under Closed-Loop Thermal Synergy, peak temperature drops to <strong class="text-emerald-700">72.9°C</strong> (-3.38°C cooler), significantly reducing thermal mechanical stress and TSV creep.
       </div>
     </section>
 
@@ -1089,16 +1185,13 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
     <section class="bg-white rounded-2xl p-8 border border-slate-200 shadow-sm">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-6 border-b border-slate-100">
         <div>
-          <h3 class="text-lg font-bold text-slate-900">5. Effective Bandwidth Retention &amp; Protocol Overhead</h3>
-          <p class="text-xs text-slate-500 mt-0.5">Verification that closed-loop thermal throttling respects the minimum 85.0% sanity floor across {total_epochs:,} epochs.</p>
+          <h3 class="text-lg font-bold text-slate-900">5. Read/Write Command Share</h3>
+          <p class="text-xs text-slate-500 mt-0.5">Reads and writes as a share of recorded ACT, RD, WR, and REF commands.</p>
         </div>
-        <span class="px-3 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-semibold">Protocol Compliance</span>
+        <span class="px-3 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-semibold">Issued Commands</span>
       </div>
       <div class="mt-6 flex justify-center overflow-x-auto">
         {svg4}
-      </div>
-      <div class="mt-4 p-4 rounded-xl bg-slate-50 border border-slate-200/80 text-xs text-slate-600 leading-relaxed">
-        <strong class="text-slate-800">Architectural Insight:</strong> All configurations retain between <strong class="text-slate-800">87.5% and 97.4%</strong> useful read/write command throughput across all benchmark workloads, comfortably exceeding the strict <strong class="text-rose-600">85.0% sanity threshold</strong>. Closed-loop thermal throttling acts as an agile, low-overhead safeguard that preserves near-peak memory bus utilization.
       </div>
     </section>
 
@@ -1115,19 +1208,126 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
         f.write(html)
 
 
+def native_manifest(csv_file):
+    source = Path(csv_file).with_suffix(".manifest.json")
+    payload = json.loads(source.read_text())
+    if payload["schema"] != "hbm-thermal-ayna-v1":
+        raise ValueError(f"Unsupported manifest schema in {source}")
+    runs = payload.get("runs", [payload])
+    result = {(run["config"], run["trace"]): run for run in runs}
+    if len(result) != len(runs):
+        raise ValueError(f"Duplicate configuration and workload in {source}")
+    return result
+
+
+def build_native_report(data, runs, threshold, out_html, replicates=()):
+    def cell(value):
+        if value is None:
+            return "—"
+        return f"{value:.6g}" if isinstance(value, float) else escape(str(value))
+
+    rows = []
+    effects = []
+    if set(runs) != {(config, trace) for config, traces in data.items() for trace in traces}:
+        raise ValueError("CSV and manifest contain different configuration/trace pairs")
+    for (config, trace), run in sorted(runs.items()):
+        records = data.get(config, {}).get(trace, [])
+        if len(records) != run["epochs"] or [item["epoch"] for item in records] != list(range(run["epochs"])):
+            raise ValueError(f"CSV and manifest disagree for {config}, {trace}")
+        max_index = len(records) - 1
+        if not math.isclose(records[max_index]["seconds"], run["duration_s"], rel_tol=1e-10):
+            raise ValueError(f"CSV and manifest durations disagree for {config}, {trace}")
+        name = NATIVE_LABELS.get(config, config)
+        workload = TEMPERATURE_WORKLOADS.get(trace, trace)
+        rows.append((workload, name, run["mode"], run["peak_temp_C"],
+                     run["time_at_or_above_warm_s"] * 1e6,
+                     run["completed_GB_s"], run["latency_p95_ns"],
+                     run["energy_J"] * 1e6,
+                     run["energy_per_completed_byte_J"] * 1e12 if run["energy_per_completed_byte_J"] is not None else None,
+                     run["edp_J_s"] * 1e12 if run["edp_J_s"] is not None else None))
+        baseline = POLICY_BASELINES.get(config)
+        reference = runs.get((baseline, trace))
+        if not matched_runs(reference, run):
+            continue
+        estimate = run["peak_temp_C"] - reference["peak_temp_C"]
+        per_seed = {run["trace_info"]["sha256"]: estimate}
+        for repeat in replicates:
+            candidate = repeat.get((config, trace))
+            control = repeat.get((baseline, trace))
+            if matched_runs(control, candidate) and candidate["mode"] == run["mode"] and all(
+                candidate[key] == run[key] for key in ("channels", "arrival_interval_ticks", "initial_mesh_C", "trace_requests")
+            ):
+                per_seed[candidate["trace_info"]["sha256"]] = candidate["peak_temp_C"] - control["peak_temp_C"]
+        interval = f"{min(per_seed.values()):+.4g} to {max(per_seed.values()):+.4g} (n={len(per_seed)})" if len(per_seed) > 1 else None
+        effects.append((workload, name, f"{estimate:+.6g}",
+                        f"{run['completed_GB_s'] - reference['completed_GB_s']:+.6g}", interval))
+
+    def table(headers, values):
+        head = "".join(f"<th scope='col'>{escape(name)}</th>" for name in headers)
+        body = "".join("<tr>" + "".join(f"<td>{cell(value)}</td>" for value in row) + "</tr>" for row in values)
+        return f"<div class='table-wrap'><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>"
+
+    metrics = table(("Workload", "Configuration", "Run mode", "Peak °C", "At/above warm (µs)",
+                     "Completed GB/s", "p95 ns", "Energy µJ", "pJ/byte", "EDP (pJ·s)"), rows)
+    contrasts = table(("Workload", "Thermal configuration", "Δ peak °C", "Δ completed GB/s", "Peak Δ range across traces"),
+                      effects) if effects else "<p>Matched fixed-policy and thermal runs are required for this comparison.</p>"
+    charts = interactive_temperature_report(data, threshold, runs)
+    Path(out_html).write_text(f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HBM Thermal Ablations</title>
+<style>
+body {{ max-width: 1480px; margin: 0 auto; padding: 1.5rem; font: 1rem system-ui, sans-serif; color: #0f172a; }}
+section {{ margin-block: 2rem; }}
+.table-wrap {{ overflow: auto; }}
+table {{ width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }}
+th, td {{ padding: .42rem .55rem; border-bottom: 1px solid #e2e8f0; text-align: left; }}
+th {{ background: #f1f5f9; }}
+{CHART_STYLES}
+</style>
+<h1>HBM thermal ablations</h1>
+<p>Ramulator 2.1 command simulation with Ayna energy and a spatial RC thermal model.</p>
+<section><h2>Epoch telemetry</h2>{charts}</section>
+<section><h2>Completed-work metrics</h2>{metrics}
+<p>EDP is reported for drained fixed-work runs. Ayna energy and the separate base-die contribution are combined in the energy totals.</p></section>
+<section><h2>Thermal policy effects</h2>{contrasts}
+<p>Each difference is the thermal-policy run minus its matched fixed-policy run.</p></section>
+</html>
+""", encoding="utf-8")
+
+
 def main():
-    csv_file = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_CSV
+    parser = argparse.ArgumentParser(description="Generate the interactive ablation report.")
+    parser.add_argument("csv_file", nargs="?", default=AYNA_CSV if os.path.exists(AYNA_CSV) else DEFAULT_CSV)
+    parser.add_argument("--output-dir", default=RESULTS_DIR)
+    parser.add_argument("--replicates", nargs="+", default=[], help="Additional ablation CSVs for per-trace effect ranges")
+    args = parser.parse_args()
+    global_output = Path(args.output_dir)
+    global_output.mkdir(parents=True, exist_ok=True)
+    csv_file = args.csv_file
     print(f"Loading ablation results from: {csv_file}")
     data = load_ablation_data(csv_file)
     max_ep, total_epochs = get_dataset_epoch_stats(data)
     print(f"Detected dataset size: {total_epochs:,} epochs (0 to {max_ep:,})")
 
-    fig1_path = os.path.join(RESULTS_DIR, "fig1_power_breakdown.svg")
-    fig2_path = os.path.join(RESULTS_DIR, "fig2_tj_trajectory.svg")
-    fig3_path = os.path.join(RESULTS_DIR, "fig3_edp_delta.svg")
-    fig4_path = os.path.join(RESULTS_DIR, "fig4_bandwidth_retention.svg")
-    fig5_path = os.path.join(RESULTS_DIR, "fig5_spatial_thermal_gradient.svg")
-    html_path = os.path.join(RESULTS_DIR, "ablation_summary.html")
+    fig1_path = global_output / "fig1_power_breakdown.svg"
+    fig2_path = global_output / "fig2_tj_trajectory.svg"
+    fig3_path = global_output / "fig3_edp_delta.svg"
+    fig4_path = global_output / "fig4_bandwidth_retention.svg"
+    fig5_path = global_output / "fig5_spatial_thermal_gradient.svg"
+    html_path = global_output / "ablation_summary.html"
+
+    first = next((record for traces in data.values() for records in traces.values() for record in records), None)
+    if first and "seconds" in first:
+        runs = native_manifest(csv_file)
+        thresholds = {run["resolved_config"].get("policy", {}).get("threshold_warm_C", 70) for run in runs.values()}
+        warm = next(iter(thresholds)) if len(thresholds) == 1 else None
+        build_native_report(data, runs, warm, html_path, [native_manifest(path) for path in args.replicates])
+        if warm is not None:
+            generate_fig2_tj_trajectory(data, fig2_path, warm_threshold_C=warm)
+        print(f"Interactive Ayna report saved to {html_path}")
+        return
 
     print(f"Generating Figure 1: Power Breakdown (Dynamic Scaling)...")
     s1 = generate_fig1_power_breakdown(data, fig1_path)
@@ -1135,12 +1335,13 @@ def main():
     print(f"Generating Figure 2: Tj Trajectory (Scaled to {total_epochs:,} Epochs)...")
     warm_threshold_C = get_warm_threshold()
 
-    s2 = generate_fig2_tj_trajectory(data, fig2_path, warm_threshold_C=warm_threshold_C)
+    generate_fig2_tj_trajectory(data, fig2_path, warm_threshold_C=warm_threshold_C)
+    s2 = interactive_temperature_report(data, warm_threshold_C)
 
-    print(f"Generating Figure 3: EDP Improvement Table & Bar Chart...")
+    print("Generating Figure 3: Energy–Delay Proxy...")
     s3, edp_tbl = generate_fig3_edp_delta(data, fig3_path)
 
-    print(f"Generating Figure 4: Bandwidth Retention vs 85% Sanity Target...")
+    print("Generating Figure 4: Read/Write Command Share...")
     s4 = generate_fig4_bandwidth_retention(data, fig4_path)
 
     print(f"Generating Figure 5: 3D Spatial Stack Thermal Gradient Heatmap (Epoch {max_ep:,})...")
@@ -1154,7 +1355,7 @@ def main():
     print(f"  Fig 1 (Power Breakdown):     {fig1_path}")
     print(f"  Fig 2 (Tj Trajectories):     {fig2_path}")
     print(f"  Fig 3 (EDP Delta Matrix):    {fig3_path}")
-    print(f"  Fig 4 (Bandwidth Retention): {fig4_path}")
+    print(f"  Fig 4 (Read/Write Command Share): {fig4_path}")
     print(f"  Fig 5 (3D Spatial Heatmap):  {fig5_path}")
     print(f"  Executive HTML Report:       {html_path}")
     print("=" * 65 + "\n")

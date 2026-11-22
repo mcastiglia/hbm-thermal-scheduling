@@ -1,32 +1,12 @@
-"""
-run_ablation.py — Full Architectural Ablation Suite for HBM Thermal Scheduler
-=============================================================================
-Sweeps 6 architectural configurations across 3 workload traces in parallel or serial:
-  Configurations:
-    1. config0_baseline       — Standard HBM4 open-loop baseline
-    2. config1_pillar1_fg     — Fine-Grained ACT_FG (sub-row activation)
-    3. config3_pillar3_therm   — Closed-Loop Thermal Scheduler (nREFI + CKE + TPAMAP)
-    4. config4_full_synergy   — Fine-Grained + Thermal Synergy
-    5. config5_folded_banks   — 3D Folded Banks (FB-HBM ISCA 2025, 64B MAT, open-loop)
-    6. config6_fb_synergy     — Folded Banks + Closed-Loop Thermal Synergy
-
-  Workload Traces:
-    1. stream.trace           — High spatial locality, sequential streaming
-    2. gups.trace             — HPC RandomAccess, zero row locality, high bank collision
-    3. llm_kvcache.trace      — Write-heavy attention KV-cache append
-
-  Total runs: 6 configs x 3 traces = 18 simulation experiments.
-  Multiprocessing: Fully parallelized across CPU cores using fork multiprocessing.
-
-EEL 6938 — Advanced Memory Architecture
-Michael Castiglia & Gabriel Martin | Fall 2026 | UCF
-"""
+"""Run the six-configuration Ramulator/Ayna ablation matrix."""
 
 import os
 import sys
 import argparse
 import time
 import csv
+import json
+from pathlib import Path
 import multiprocessing as mp
 from contextlib import nullcontext
 from tempfile import TemporaryDirectory
@@ -35,7 +15,9 @@ from typing import List, Dict, Tuple, Optional, Any
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from scripts.run_simulation import run_simulation
+from scripts.run_simulation import (
+    CSV_COLUMNS, add_workload_arguments, run_simulation, workload_overrides, write_json,
+)
 
 
 CONFIGS = [
@@ -72,6 +54,7 @@ def _simulation_worker(task: Dict[str, Any]) -> Tuple[str, bool, float, str]:
             epochs_override=epochs,
             epoch_cycles_override=epoch_cycles,
             output_csv_override=out_csv,
+            config_overrides=task["overrides"],
         )
         elapsed = time.time() - t0
         return (f"{cfg_name} on {trace_name}", True, elapsed, out_csv)
@@ -83,24 +66,31 @@ def _simulation_worker(task: Dict[str, Any]) -> Tuple[str, bool, float, str]:
 def run_full_ablation(
     epochs: int = 50,
     epoch_cycles: int = 50000,
-    output_csv: str = "results/ablation_results.csv",
+    output_csv: str = "results/ablation_ayna.csv",
     config_filter: Optional[List[str]] = None,
     append: bool = False,
     jobs: int = 1,
+    overrides=None,
+    trace_paths=None,
 ):
     if not os.path.isabs(output_csv):
         output_csv = os.path.join(PROJECT_ROOT, output_csv)
 
     os.makedirs(os.path.dirname(output_csv), exist_ok=True)
     active_configs = [c for c in CONFIGS if config_filter is None or c[0] in config_filter]
-    total_runs = len(active_configs) * len(TRACES)
+    active_traces = TRACES if trace_paths is None else [(Path(path).name, path) for path in trace_paths]
+    if len({name for name, _ in active_traces}) != len(active_traces):
+        raise ValueError("Choose distinct trace basenames")
+    total_runs = len(active_configs) * len(active_traces)
+    if jobs < 1 or total_runs < 1:
+        raise ValueError("Choose at least one worker and one configuration/trace pair")
     actual_jobs = min(jobs, total_runs)
 
     print("=" * 70)
     print("  HBM ARCHITECTURE SIMULATION — ABLATION SWEEP")
     print("=" * 70)
     print(f"  Configs:      {len(active_configs)} {[c[0] for c in active_configs]}")
-    print(f"  Traces:       {len(TRACES)} {[t[0] for t in TRACES]}")
+    print(f"  Traces:       {len(active_traces)} {[t[0] for t in active_traces]}")
     print(f"  Total Runs:   {total_runs}")
     print(f"  Parallel Jobs:{actual_jobs} worker processes (Multithreaded / Multiprocess)")
     print(f"  Epochs / Run: {epochs}")
@@ -109,10 +99,10 @@ def run_full_ablation(
     print("=" * 70)
 
     t0_all = time.time()
-    with TemporaryDirectory(prefix="hbm-ablation-") as temp_dir:
+    with TemporaryDirectory(prefix=".hbm-ablation-", dir=os.path.dirname(output_csv)) as temp_dir:
         tasks: List[Dict[str, Any]] = []
         for cfg_name, cfg_path in active_configs:
-            for trace_name, trace_path in TRACES:
+            for trace_name, trace_path in active_traces:
                 tasks.append({
                     "cfg_name": cfg_name,
                     "cfg_path": cfg_path,
@@ -120,6 +110,7 @@ def run_full_ablation(
                     "trace_path": trace_path,
                     "epochs": epochs,
                     "epoch_cycles": epoch_cycles,
+                    "overrides": overrides,
                     "out_csv": os.path.join(temp_dir, f"{cfg_name}_{trace_name}.csv"),
                 })
 
@@ -142,24 +133,46 @@ def run_full_ablation(
         if failed_runs:
             raise RuntimeError(f"{failed_runs} of {total_runs} ablation simulations failed")
 
-        print("\nConsolidating results into master ablation CSV...")
-        mode = "a" if append else "w"
-        header_written = append and os.path.exists(output_csv)
+        output = Path(output_csv)
+        sidecar = output.with_suffix(".manifest.json")
+        staged = Path(temp_dir) / "combined.csv"
+        staged_sidecar = Path(temp_dir) / "combined.json"
+        runs = []
         total_records = 0
-
-        with open(output_csv, mode, newline="") as master_f:
-            master_writer = csv.writer(master_f)
+        with staged.open("w", newline="") as master:
+            writer = csv.writer(master)
+            writer.writerow(CSV_COLUMNS)
+            if append and output.exists():
+                previous = json.loads(sidecar.read_text())
+                runs += previous["runs"]
+                with output.open(newline="") as source:
+                    reader = csv.reader(source)
+                    if tuple(next(reader)) != CSV_COLUMNS:
+                        raise ValueError("Append requires an existing Ayna-format ablation")
+                    writer.writerows(reader)
+            pairs = {(run["config"], run["trace"]) for run in runs}
             for task in tasks:
-                with open(task["out_csv"], newline="") as tf:
-                    reader = csv.reader(tf)
-                    header = next(reader)
-                    if not header_written:
-                        master_writer.writerow(header)
-                        header_written = True
-
-                    for row in reader:
-                        master_writer.writerow(row)
-                        total_records += 1
+                part = Path(task["out_csv"])
+                run = json.loads(part.with_suffix(".manifest.json").read_text())
+                pair = run["config"], run["trace"]
+                if pair in pairs:
+                    raise ValueError(f"Duplicate config and trace {pair}. Use a separate output for repeated seeds.")
+                pairs.add(pair)
+                runs.append(run)
+                with part.open(newline="") as source:
+                    reader = csv.reader(source)
+                    if tuple(next(reader)) != CSV_COLUMNS:
+                        raise ValueError(f"Invalid result header in {part}")
+                    rows = list(reader)
+                    seen = {(int(row[2]), int(row[3])) for row in rows if tuple(row[:2]) == pair}
+                    expected = {(epoch, layer) for epoch in range(run["epochs"]) for layer in range(8)}
+                    if seen != expected or len(rows) != len(expected):
+                        raise ValueError(f"Incomplete or duplicate epoch/layer data for {pair}")
+                    writer.writerows(rows)
+                    total_records += len(rows)
+        write_json(staged_sidecar, {"schema": "hbm-thermal-ayna-v1", "runs": runs})
+        os.replace(staged, output)
+        os.replace(staged_sidecar, sidecar)
 
     total_time = time.time() - t0_all
     print("=" * 70)
@@ -188,8 +201,8 @@ def main():
     parser.add_argument(
         "--output",
         type=str,
-        default="results/ablation_results.csv",
-        help="Consolidated CSV path (default: results/ablation_results.csv)",
+        default="results/ablation_ayna.csv",
+        help="Consolidated CSV path (default: results/ablation_ayna.csv)",
     )
     parser.add_argument(
         "--configs",
@@ -208,6 +221,8 @@ def main():
         default=default_jobs,
         help=f"Number of parallel worker processes to use (default: {default_jobs} on this system)",
     )
+    parser.add_argument("--traces", nargs="+", help="Override the workload trace paths")
+    add_workload_arguments(parser)
     args = parser.parse_args()
     if args.configs:
         unknown_configs = set(args.configs) - {name for name, _ in CONFIGS}
@@ -221,6 +236,8 @@ def main():
         config_filter=args.configs,
         append=args.append,
         jobs=args.jobs,
+        overrides=workload_overrides(args),
+        trace_paths=args.traces,
     )
 
 

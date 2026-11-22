@@ -1,88 +1,65 @@
 # HBM Thermal Scheduler
 
-A proof-of-concept closed-loop thermal-aware memory scheduler for High Bandwidth Memory (HBM3/HBM4) stacks.
+A trace-driven HBM4 architecture study for EEL 6938 at the University of Central Florida. Michael Castiglia and Gabriel Martin.
 
-**Michael Castiglia & Gabriel Martin**
-EEL 6938 ST: Advanced Memory Architecture — Fall 2026
-University of Central Florida
-
----
-
-## Overview
-
-This project implements a closed-loop thermal feedback controller for HBM memory stacks. At each 1 ms simulation epoch, per-layer power is read from the [Ayna](https://github.com/CMU-SAFARI/HBM-Power) power model (built into Ramulator 2.1), fed into a compact 3D RC thermal solver, and used to dynamically adjust per-layer refresh rates (`nREFI`), CKE gating, and hot-bank address remapping to reduce peak junction temperature and energy-delay product.
-
-Three techniques are evaluated in isolation and in combination:
-
-- **Pillar 1 — Fine-Grained Activation (`ACT_FG`):** A new HBM command defined via Ramulator 2.1's Python codegen that relaxes `tFAW` and `tRRD` for sub-row 256B activations.
-- **Pillar 3 — Thermal Refresh & CKE Gating:** Per-layer `nREFI` scaling driven by live temperature feedback (1×/2×/4× at 70°C/80°C thresholds) and aggressive clock-enable power-down.
-- **Pillar 3 (cont.) — Hot-Bank Remapping:** XOR-based address remapping that migrates requests away from thermally stressed banks to cooler layers.
-
-## Dependencies
-
-- [Ramulator 2.1](https://github.com/CMU-SAFARI/ramulator2) (includes Ayna HBM power model)
-- Python ≥ 3.10
-- NumPy, PyYAML, Matplotlib
+The simulator combines Ramulator 2.1 command timing, its built-in Ayna integration from HBM-Power, and a spatial RC thermal model. The main experiment compares stock HBM4, a fine-grained ACT projection, and a Folded Banks projection under fixed and temperature-aware scheduling. The temperature-aware scheduler keeps request addresses stable. Adaptive all-bank refresh is a separately controlled experiment.
 
 ## Build
 
-```bash
-git clone --recurse-submodules https://github.com/mcastiglia/hbm-thermal-scheduling
-cd hbm-thermal-scheduler
-
-# Build Ramulator 2.1
-cd extern/ramulator2 && mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release && make -j$(nproc)
-cd ../../..
-
-# Install Python dependencies
-pip install -r requirements.txt
-```
-
-## Run
+Use Linux with Git, CMake 3.22+, a C++20 compiler, and Python 3.11+ with `venv`. On a cluster, load those tools using the site's environment modules and run setup on a node where builds and dependency downloads are allowed.
 
 ```bash
-# Single config
-python scripts/run_simulation.py --config configs/config4_full_synergy.yaml --trace traces/stream.trace
-
-# Full ablation sweep (all configs × all traces)
-python scripts/run_ablation.py
-
-# Plot results
-python scripts/plot_results.py
+sh scripts/setup_slurm.sh
+sbatch scripts/run_thermal_study.slurm --smoke
+sbatch scripts/run_thermal_study.slurm
 ```
 
-## Configs
+Setup initializes the pinned submodules, installs NumPy and PyYAML in `build/venv`, builds Ramulator from a project-owned source copy, and builds the epoch driver and standalone HBM-Power runner. It then checks the live simulator against standalone HBM-Power. The batch files automatically use `build/venv/bin/python` when available, and the thermal-study preset generates its own traces. For interactive commands, activate the environment with `. build/venv/bin/activate`.
 
-| Config | Description |
-|--------|-------------|
-| `config0_baseline.yaml` | Stock HBM3, uniform refresh, no thermal feedback |
-| `config1_pillar1_fg.yaml` | Fine-grained ACT_FG activation only |
-| `config3_pillar3_therm.yaml` | Thermal refresh + CKE gating + hot-bank remap |
-| `config4_full_synergy.yaml` | Pillars 1 + 3 combined, full closed-loop |
+Set `BUILD_JOBS` to control build parallelism or `PYTHON` to choose the Python executable. Keep the compiler modules available to the job if their runtime libraries are needed on compute nodes.
 
-## Repository Structure
+## Run the experiments
 
-```
-hbm-thermal-scheduler/
-├── extern/ramulator2/          # Ramulator 2.1 submodule (includes Ayna)
-├── src_extensions/
-│   ├── dram/hbm3_fg_spec.py    # ACT_FG command definition (Python codegen)
-│   ├── controller/thermal_hbm34.py  # Thermal refresh manager (Python subclass)
-│   └── addr_mapper/tpamap_hbm.cpp   # XOR hot-bank remap extension
-├── thermal_engine/
-│   ├── rc_stack_solver.py      # 8-layer × 4-BG 3D RC thermal mesh solver
-│   └── micron_baseline.py      # TN-41-01 IDD analytical baseline
-├── configs/                    # YAML simulation configs
-├── traces/                     # STREAM, GUPS, LLM KV-cache traces
-└── scripts/
-    ├── run_simulation.py       # Epoch driver (sim → Ayna → RC solver → feedback)
-    ├── run_ablation.py         # Sweeps all configs × traces
-    └── plot_results.py         # Generates power, temperature, and EDP plots
+```bash
+# Reproducible workload set. Add --controls for balanced and moving-hotspot traces.
+python3 scripts/gen_traces.py --seed 1
+
+# Default sustained-load matrix, 6 configurations × 3 workloads
+python3 scripts/run_ablation.py --jobs 6
+python3 scripts/plot_results.py
+
+# Matched-work stress case with the same initial hotspot in every configuration
+python3 scripts/run_ablation.py --mode fixed-work --request-limit 20000 \
+  --epochs 100 --epoch-cycles 10000 --hotspot-temp 85 \
+  --output results/ablation_ayna_hotspot.csv --jobs 6
+python3 scripts/plot_results.py results/ablation_ayna_hotspot.csv --output-dir results/hotspot
+
+# Batch submission from the repository root
+sbatch scripts/run_ablation.slurm --mode fixed-work --request-limit 20000 \
+  --epochs 100 --epoch-cycles 10000 --hotspot-temp 85
 ```
 
-## References
+The default matrix writes `results/ablation_ayna.csv` and `results/ablation_ayna.manifest.json`. The report reads both files. Use its metric selector to compare temperature, policy deltas, Ayna power components, and completed bandwidth. Hover for rounded readouts, drag to zoom, and open the heatmap to select a configuration and epoch. The CSV retains the full values. Pass `--replicates` with additional ablation CSVs to show ranges across independently generated traces.
 
-- Ramulator 2.1: [CMU-SAFARI/ramulator2](https://github.com/CMU-SAFARI/ramulator2)
-- Ayna: [CMU-SAFARI/HBM-Power](https://github.com/CMU-SAFARI/HBM-Power) — F. Yaglikci et al., *"Ayna: An Accurate HBM Power Model"*, MICRO 2025
-- Micron TN-41-01: *HBM Power Estimation*
+The default run repeats each trace up to a common tick budget. Fixed-work mode replays a finite prefix and drains accepted requests before calculating EDP. In that mode, `--epochs` is a limit and an incomplete run fails. A 50,000-tick epoch at the supplied HBM4 preset is 12.5 µs. For deliberate feedback tests at short timescales, use matched initial hotspot conditions with `--hotspot-temp`. Treat long-run temperature claims as a separate experiment with a justified warm-up or initial state.
+
+| Organization | Fixed scheduler | Temperature-aware scheduler |
+| --- | --- | --- |
+| Stock HBM4 | `config0_baseline` | `config3_pillar3_therm` |
+| Fine-grained ACT projection | `config1_pillar1_fg` | `config4_full_synergy` |
+| Folded Banks projection | `config5_folded_banks` | `config6_fb_synergy` |
+
+Use `--adaptive-refresh` to enable 1×/2×/4× all-bank refresh, `--arrival-interval` to vary offered load, and `--traces` to supply a generated workload set to the ablation runner. The generator and simulator both accept `--channels`. Use `--activation-scale`, `--stock-timing`, `--stock-placement`, and `--base-die-power` to isolate the variant assumptions. A YAML `power.data_pattern` mapping accepts Ayna's built-in `dq_rate`, `tsv_rate`, and `bg_rate` parameters.
+
+### Replay a run with standalone HBM-Power
+
+```bash
+python3 scripts/run_simulation.py --config configs/config0_baseline.yaml \
+  --trace traces/stream.trace --epochs 2 --command-trace results/stock.commands \
+  --output-csv results/stock_ayna.csv
+python3 scripts/validate_architecture.py --runner build/hbm-power/bin/HBM3_runner \
+  --manifest results/stock_ayna.manifest.json --command-trace results/stock.commands \
+  --export-dir results/stock_replay
+```
+
+The replay uses Ramulator's exported timing, electrical settings, and completed command timestamps to compare per-pseudo-channel energy. The HBM4 electrical profiles and projected organizations are simulation assumptions. See the [system architecture](system-architecture.md) for placement, scope, and metric definitions.

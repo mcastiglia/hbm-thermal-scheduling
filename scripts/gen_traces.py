@@ -18,9 +18,11 @@ Michael Castiglia & Gabriel Martin | Fall 2026 | UCF
 """
 
 import os
+import json
 import sys
 import random
 import argparse
+from pathlib import Path
 
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "traces")
 N_REQUESTS = 500_000       # requests per trace
@@ -59,14 +61,14 @@ def gen_stream(path, n=N_REQUESTS, seed=1):
 
 
 # ── 2. GUPS trace ─────────────────────────────────────────────────────
-def gups_addr(rng, hot=True):
+def gups_addr(rng, hot=True, hot_quadrant=0):
     """Generate a GUPS-style pseudo-random HBM4 address."""
     if hot:
         # Hot 10%: concentrated in BankGroup 0, random banks, low rows (thermal hotspot)
         pc  = rng.randint(0, PC - 1)
         sid = rng.randint(0, SID - 1)
-        bg  = 0                           # concentrated in BG 0
-        bk  = rng.randint(0, BK // 2 - 1) # banks 0..3 (hot quadrant)
+        bg  = hot_quadrant // 2
+        bk  = (hot_quadrant % 2) * (BK // 2) + rng.randrange(BK // 2)
         row = rng.randint(0, ROWS // 4)   # low quarter of rows
         col = rng.randint(0, COLS - 1)
     else:
@@ -79,16 +81,19 @@ def gups_addr(rng, hot=True):
     return pc, sid, bg, bk, row, col
 
 
-def gen_gups(path, n=N_REQUESTS, seed=2):
-    """Random access, 90/10 hotspot, alternating R->W update pattern."""
+def gen_gups(path, n=N_REQUESTS, seed=2, hot_fraction=0.90, moving=False):
+    """Generate random same-address read/write updates with a configurable hotspot."""
     rng = random.Random(seed)
+    change_at = (n // 4) * 2
     with open(path, "w") as f:
-        for i in range(n):
-            hot  = rng.random() < 0.90
-            pc, sid, bg, bk, row, col = gups_addr(rng, hot)
-            rw = "R" if i % 2 == 0 else "W"
-            f.write(f"{rw} {CH},{pc},{sid},{bg},{bk},{row},{col}\n")
-    print(f"[gups]        {n:>7,} requests → {path}")
+        for index in range(0, n, 2):
+            quadrant = 3 if moving and index >= change_at else 0
+            addr = gups_addr(rng, rng.random() < hot_fraction, quadrant)
+            addr_text = ",".join(str(part) for part in (CH, *addr))
+            f.write(f"R {addr_text}\n")
+            if index + 1 < n:
+                f.write(f"W {addr_text}\n")
+    print(f"[random]      {n:>7,} requests → {path}")
 
 
 # ── 3. LLM KV-cache trace ─────────────────────────────────────────────
@@ -159,25 +164,53 @@ def main():
     parser = argparse.ArgumentParser(description="Generate synthetic memory traces for HBM4/HBM3.")
     parser.add_argument("--count", type=int, default=N_REQUESTS, help=f"Requests per trace (default: {N_REQUESTS})")
     parser.add_argument("--outdir", type=str, default=OUT_DIR, help=f"Output directory (default: {OUT_DIR})")
+    parser.add_argument("--seed", type=int, default=1, help="Base seed for the trace set")
+    parser.add_argument("--hot-fraction", type=float, default=0.9, help="Random updates sent to the hot quadrant")
+    parser.add_argument("--controls", action="store_true", help="Also generate balanced and moving-hotspot traces")
+    parser.add_argument("--channels", type=int, default=1, help="Deterministically stripe physical addresses across channels")
     args = parser.parse_args()
+    if min(args.count, args.channels) < 1 or not 0 <= args.hot_fraction <= 1:
+        parser.error("--count and --channels must be positive, and --hot-fraction must be between 0 and 1")
 
-    out_dir = args.outdir
-    os.makedirs(out_dir, exist_ok=True)
+    out_dir = Path(args.outdir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    workloads = [
+        ("stream", gen_stream, args.seed, {}),
+        ("gups", gen_gups, args.seed + 1, {"hot_fraction": args.hot_fraction}),
+        ("llm_kvcache", gen_llm_kvcache, args.seed + 2, {}),
+    ]
+    if args.controls:
+        workloads.extend([
+            ("balanced", gen_gups, args.seed + 1, {"hot_fraction": 0}),
+            ("moving_hotspot", gen_gups, args.seed + 1, {"hot_fraction": args.hot_fraction, "moving": True}),
+        ])
+    for name, generate, seed, settings in workloads:
+        trace = out_dir / f"{name}.trace"
+        generate(trace, n=args.count, seed=seed, **settings)
+        if args.channels > 1:
+            staged = trace.with_suffix(".striped")
+            with trace.open() as source, staged.open("w") as target:
+                for line in source:
+                    prefix, address = line.split(",", 1)
+                    fields = [int(field) for field in address.split(",")]
+                    channel = sum(field * prime for field, prime in zip(fields, (17, 31, 13, 23, 11, 7))) % args.channels
+                    target.write(f"{prefix.split()[0]} {channel},{address}")
+            staged.replace(trace)
+        metadata = {"workload": name, "seed": seed, "requests": args.count,
+                    "channels": args.channels, **settings}
+        if name == "llm_kvcache":
+            metadata["phases"] = [
+                {"name": "Prefill", "requests": PREFILL_TOKENS},
+                {"name": "Decode", "requests": DECODE_STEPS * COLS},
+            ]
+        elif name == "moving_hotspot" and args.count >= 4:
+            metadata["phases"] = [
+                {"name": "Hot quadrant 0", "requests": (args.count // 4) * 2},
+                {"name": "Hot quadrant 3", "requests": args.count - (args.count // 4) * 2},
+            ]
+        trace.with_suffix(".meta.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        validate(trace, name)
 
-    print(f"Generating HBM4 synthetic traces in {out_dir}/ (HBM4_32Gb_8Hi: 2 BG x 8 BK x 16k rows)\n")
-
-    stream_path   = os.path.join(out_dir, "stream.trace")
-    gups_path     = os.path.join(out_dir, "gups.trace")
-    kvcache_path  = os.path.join(out_dir, "llm_kvcache.trace")
-
-    gen_stream(stream_path, n=args.count)
-    gen_gups(gups_path, n=args.count)
-    gen_llm_kvcache(kvcache_path, n=args.count)
-
-    print("\nR/W split validation:")
-    validate(stream_path,  "stream.trace     ")
-    validate(gups_path,    "gups.trace       ")
-    validate(kvcache_path, "llm_kvcache.trace")
     print("\nHBM4 trace generation complete.")
 
 
