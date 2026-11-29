@@ -58,7 +58,7 @@ class EpochDriver:
         snapshot = json.loads(raw)
         controllers = snapshot["stats"]["controller"]
         for controller in controllers if isinstance(controllers, list) else [controllers]:
-            plugins = controller["controller_plugin"]
+            plugins = controller.get("controller_plugin", [])
             for plugin in plugins if isinstance(plugins, list) else [plugins]:
                 for name, value in plugin.items():
                     if name.startswith("E_") or name in ("avg_power_mW", "vDD", "vDDQ") or name.startswith("iDD"):

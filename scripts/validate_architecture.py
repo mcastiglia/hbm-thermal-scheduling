@@ -14,7 +14,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts.run_simulation import (
-    PROJECT_ROOT, ayna_stats, calibrate_activation, controllers, make_dram, native_config,
+    POWER_SCHEMAS, PROJECT_ROOT, ayna_stats, calibrate_activation, controllers, make_dram, native_config,
     ramulator, resolved_timing, write_json,
 )
 from src_extensions.native.driver import EpochDriver
@@ -177,6 +177,8 @@ def main():
         runner = args.runner.resolve() if args.runner else None
         if args.manifest:
             run = json.loads(args.manifest.read_text())
+            if run["schema"] != POWER_SCHEMAS["ayna"] or "ayna_power_config" not in run:
+                parser.error("--manifest requires a single Ayna run for standalone replay")
             _, dram, _ = make_dram(run["resolved_config"]["dram"])
             directory = args.export_dir or Path(tmp)
             for channel in range(run["channels"]):

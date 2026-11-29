@@ -43,6 +43,8 @@ The default matrix writes `results/ablation_ayna.csv` and `results/ablation_ayna
 
 The default run repeats each trace up to a common tick budget. Fixed-work mode replays a finite prefix and drains accepted requests before calculating EDP. In that mode, `--epochs` is a limit and an incomplete run fails. A 50,000-tick epoch at the supplied HBM4 preset is 12.5 µs. For deliberate feedback tests at short timescales, use matched initial hotspot conditions with `--hotspot-temp`. Treat long-run temperature claims as a separate experiment with a justified warm-up or initial state.
 
+For long sustained runs focused on temperature, energy, and bandwidth, pass `--no-latency` to skip the exact per-request latency histogram. This reduces memory use without changing simulated requests, timing, or temperatures. Keep latency enabled on fixed-work runs when comparing p95 latency.
+
 | Organization | Fixed scheduler | Temperature-aware scheduler |
 | --- | --- | --- |
 | Stock HBM4 | `config0_baseline` | `config3_pillar3_therm` |
@@ -50,6 +52,25 @@ The default run repeats each trace up to a common tick budget. Fixed-work mode r
 | Folded Banks projection | `config5_folded_banks` | `config6_fb_synergy` |
 
 Use `--adaptive-refresh` to enable 1×/2×/4× all-bank refresh, `--arrival-interval` to vary offered load, and `--traces` to supply a generated workload set to the ablation runner. The generator and simulator both accept `--channels`. Use `--activation-scale`, `--stock-timing`, `--stock-placement`, and `--base-die-power` to isolate the variant assumptions. A YAML `power.data_pattern` mapping accepts Ayna's built-in `dq_rate`, `tsv_rate`, and `bg_rate` parameters.
+
+### Fast runs with the legacy power model
+
+```bash
+# Local ablation matrix, 10 epochs per run by default
+python3 scripts/run_ablation.py --power-model legacy --jobs 6
+python3 scripts/plot_results.py results/ablation_legacy.csv --output-dir results/legacy
+
+# Single configuration, with an explicit epoch budget
+python3 scripts/run_simulation.py --config configs/config0_baseline.yaml \
+  --power-model legacy --epochs 5
+
+# Short sustained and fixed-work studies in one Slurm job
+sbatch scripts/run_thermal_study.slurm --fast
+```
+
+The legacy model applies the previous ablation's fixed ACT, read, write, and refresh energies to the commands issued by Ramulator. It adds constant standby power per simulated channel and uses actual elapsed time for the thermal solver. Live Ayna simulation and ACT calibration are bypassed. Use this mode for quick architecture and thermal checks. The report labels which model produced the energy estimates.
+
+Both Python runners accept `--epochs` and `--epoch-cycles` to override the legacy defaults. The Slurm fast preset uses 10 sustained epochs and a 2,000-request fixed-work replay with a 20-epoch cap, at 50,000 ticks per epoch. For a custom Slurm ablation, pass `--power-model legacy` to `scripts/run_ablation.slurm`.
 
 ### Replay a run with standalone HBM-Power
 

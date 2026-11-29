@@ -220,6 +220,7 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
   std::vector<int> signals;
   std::unique_ptr<Layout> layout;
   ThermalRefresh* refresh_manager{};
+  bool track_bank_activity;
 
   void accrue(int pc, Clk_t tick) {
     const Clk_t elapsed = tick - last_change[pc];
@@ -230,6 +231,7 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
 
   void init() override {
     ctrl = cast_parent<ControllerBase>();
+    track_bank_activity = m_config["track_bank_activity"].as(true);
     building_channels->push_back(this);
     const auto refresh = building_state->refresh_managers.find(ctrl);
     if (refresh != building_state->refresh_managers.end()) refresh_manager = refresh->second;
@@ -274,7 +276,7 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
     if (signal == Act || signal == Read || signal == Write) {
       const int node = layout->node(req.addr_vec);
       weights[pc][signal][node] += 1;
-      if (signal == Act) {
+      if (signal == Act && track_bank_activity) {
         const int id = ctrl->m_device.get_flat_bank_id(req.addr_vec);
         accrue(pc, ctrl->m_clk);
         if (banks[id].active_node >= 0) --open[pc][banks[id].active_node];
@@ -282,6 +284,7 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
         ++open[pc][node];
       }
     }
+    if (!track_bank_activity && signal != Refresh) return;
 
     // The primary matrix uses open-page RD/WR. Auto-precharge events use
     // issue-time spatial attribution when enabled for validation.
@@ -313,7 +316,7 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
 
   void finish_window(Clk_t elapsed) {
     for (size_t pc = 0; pc < weights.size(); ++pc) {
-      accrue(pc, ctrl->m_clk);
+      if (track_bank_activity) accrue(pc, ctrl->m_clk);
       for (int node = 0; node < nodes; ++node) {
         weights[pc][Idle][node] = elapsed * coverage[pc][node];
       }
@@ -396,6 +399,7 @@ class EpochDriver {
   uint64_t read_done = 0;
   uint64_t write_done = 0;
   bool repeat;
+  bool record_latency;
 
   void load_trace(const char* path, uint64_t limit) {
     std::ifstream input(path);
@@ -438,7 +442,7 @@ class EpochDriver {
       ++read_done;
     }
     if (!it->second.writer && !it->second.readers) in_flight.erase(it);
-    ++latencies[clock - arrival];
+    if (record_latency) ++latencies[clock - arrival];
   }
 
   void offer_request() {
@@ -471,6 +475,7 @@ class EpochDriver {
   EpochDriver(const char* config, const char* path, bool repeat, Clk_t interval, uint64_t limit)
       : interval(interval), repeat(repeat) {
     const auto root = Config::parse_config_string(config);
+    record_latency = root["record_latency"].as(true);
     state = {
         root["folded"].as(false),
         root["warm"].as(70.0),

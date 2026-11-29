@@ -1,4 +1,4 @@
-"""Run a live Ramulator/Ayna epoch loop and export physical-time telemetry."""
+"""Run a live Ramulator epoch loop and export power and thermal telemetry."""
 
 import argparse
 import csv
@@ -37,6 +37,13 @@ ENERGY_COMPONENTS = {
     "idle_background": ("E_bg_pre",),
 }
 ENERGY_NAMES = (*ENERGY_COMPONENTS, "base_die")
+POWER_SCHEMAS = {"ayna": "hbm-thermal-ayna-v1", "legacy": "hbm-thermal-legacy-v1"}
+LEGACY_EPOCHS = 10
+# Historical ablation coefficients (ACT, RD, WR, REF in pJ; standby W per channel).
+LEGACY_COEFFICIENTS = {
+    "HBM3": (1713.3, 1088.0, 707.5, 3262.3, 0.15664),
+    "HBM4": (1450.0, 920.0, 610.0, 2800.0, 0.175),
+}
 CSV_COLUMNS = (
     "config", "trace", "epoch", "layer", "power_W", "temp_C",
     "num_act", "num_rd", "num_wr", "num_ref", "remapped_accesses",
@@ -113,7 +120,7 @@ def make_dram(cfg):
 
 
 def native_config(dram, power, policy, folded, channels, record_path=None, *, closed_page=False):
-    plugins = [ramulator.controller_plugin.Ayna(power=power)]
+    plugins = [ramulator.controller_plugin.Ayna(power=power)] if power is not None else []
     if record_path is not None:
         plugins.append(ramulator.controller_plugin.CmdTraceRecorder(path=str(record_path)))
     controller = ramulator.controller.HBM34(
@@ -127,7 +134,7 @@ def native_config(dram, power, policy, folded, channels, record_path=None, *, cl
         channel_mapper=ramulator.channel_mapper.PassThroughChannelMapper(),
     ).to_config()
     for ctrl in memory["controllers"]:
-        ctrl["controller_plugins"].append({"impl": "EpochTelemetry"})
+        ctrl["controller_plugins"].append({"impl": "EpochTelemetry", "track_bank_activity": power is not None})
         if policy.get("temperature_scheduler", False):
             ctrl["scheduler"] = {"impl": "ThermalFRFCFS"}
         if policy.get("temperature_refresh", False):
@@ -186,51 +193,75 @@ def calibrate_activation(stock, variant, power, scale):
         }
 
 
-def allocate_power(snapshot, previous, elapsed, base_power):
-    """Use Ayna's domain energy totals and component-weighted physical footprints."""
+def legacy_power_config(standard, scale):
+    act, read, write, refresh, background = LEGACY_COEFFICIENTS[standard]
+    return {
+        "command_energy_pJ": {"activation": act * scale, "read": read, "write": write, "refresh": refresh},
+        "background_W_per_channel": background,
+    }
+
+
+def allocate_power(snapshot, previous, elapsed, base_power, legacy=None):
+    """Attribute energy to the thermal mesh using each channel's physical footprints."""
     component_pJ = dict.fromkeys(ENERGY_COMPONENTS, 0.0)
     mesh_pJ = np.zeros(32)
     commands = np.zeros((7, 32))
-    current_power = ramulator.power.summarize(snapshot["stats"])
-    prior_power = ramulator.power.summarize(previous["stats"])
+    if legacy is None:
+        channel_power = zip(ramulator.power.summarize(snapshot["stats"]),
+                            ramulator.power.summarize(previous["stats"]), strict=True)
+    else:
+        channel_power = [(None, None)] * len(snapshot["channels"])
+        command_energy = legacy["command_energy_pJ"]
+        legacy_rates = np.array([command_energy.get(key, 0.0) for key in ENERGY_COMPONENTS])
+        background_pJ = legacy["background_W_per_channel"] * elapsed * 1e12
+
     channel_epochs = []
-    for current, prior, channel, ctrl, prev_ctrl in zip(
-        current_power, prior_power, snapshot["channels"], controllers(snapshot), controllers(previous), strict=True
+    for (current, prior), channel, ctrl, prev_ctrl in zip(
+        channel_power, snapshot["channels"], controllers(snapshot), controllers(previous), strict=True
     ):
-        raw = ayna_stats(ctrl)
-        prior_raw = ayna_stats(prev_ctrl)
-        if raw["unmodelled_commands"] != prior_raw["unmodelled_commands"]:
-            raise RuntimeError(f"{current.channel} issued commands without Ayna coverage: {channel['counts']}")
-        domains = np.array(current.domain_energy_pJ) - np.array(prior.domain_energy_pJ)
-        components = np.array([
-            sum(current.breakdown_pJ[key] - prior.breakdown_pJ[key] for key in keys)
-            for keys in ENERGY_COMPONENTS.values()
-        ])
-        total = current.energy_pJ - prior.energy_pJ
-        if not (np.isclose(domains.sum(), total, rtol=1e-9, atol=1e-5) and
-                np.isclose(components.sum(), total, rtol=1e-9, atol=1e-5)):
-            raise RuntimeError(f"Ayna component and domain energies do not reconcile for {current.channel}")
         weights = np.array(channel["weights"])
         commands += weights.sum(axis=0)
-        # Preserve idle power in every populated domain and conserve the
-        # exact domain energy even when issue and energy land in adjacent epochs.
-        totals_by_component = weights.sum(axis=(0, 2))
-        coefficients = np.divide(
-            np.maximum(components, 0), totals_by_component,
-            out=np.zeros_like(components), where=totals_by_component != 0,
-        )
-        for domain_weight, energy in zip(weights, domains, strict=True):
-            footprint = coefficients @ domain_weight
-            if not footprint.sum():
-                footprint = domain_weight[-1]
-            mesh_pJ += energy * footprint / footprint.sum()
+        if legacy is None:
+            raw, prior_raw = ayna_stats(ctrl), ayna_stats(prev_ctrl)
+            unmodelled = raw["unmodelled_commands"]
+            if unmodelled != prior_raw["unmodelled_commands"]:
+                raise RuntimeError(f"{current.channel} issued commands without Ayna coverage: {channel['counts']}")
+            domains = np.array(current.domain_energy_pJ) - np.array(prior.domain_energy_pJ)
+            components = np.array([
+                sum(current.breakdown_pJ[key] - prior.breakdown_pJ[key] for key in keys)
+                for keys in ENERGY_COMPONENTS.values()
+            ])
+            total = current.energy_pJ - prior.energy_pJ
+            if not (np.isclose(domains.sum(), total, rtol=1e-9, atol=1e-5) and
+                    np.isclose(components.sum(), total, rtol=1e-9, atol=1e-5)):
+                raise RuntimeError(f"Ayna component and domain energies do not reconcile for {current.channel}")
+            # Preserve domain energy when the issue and energy land in adjacent epochs.
+            totals_by_component = weights.sum(axis=(0, 2))
+            coefficients = np.divide(
+                np.maximum(components, 0), totals_by_component,
+                out=np.zeros_like(components), where=totals_by_component != 0,
+            )
+            for domain_weight, energy in zip(weights, domains, strict=True):
+                footprint = coefficients @ domain_weight
+                if not footprint.sum():
+                    footprint = domain_weight[-1]
+                mesh_pJ += energy * footprint / footprint.sum()
+        else:
+            unmodelled = None
+            cell_energy = weights * legacy_rates[None, :, None]
+            standby = weights[:, -1]
+            cell_energy[:, -1] = standby * (background_pJ / standby.sum())
+            mesh_pJ += cell_energy.sum(axis=(0, 1))
+            components = cell_energy.sum(axis=(0, 2))
+            domains = cell_energy.sum(axis=(1, 2))
+            total = float(domains.sum())
         for key, value in zip(component_pJ, components, strict=True):
             component_pJ[key] += float(value)
 
         refresh, old_refresh = ctrl["refresh_manager"], prev_ctrl["refresh_manager"]
         channel_epochs.append({
-            "channel": current.channel, "energy_pJ": total, "domain_energy_pJ": domains.tolist(),
-            "commands": channel["counts"], "unmodelled_commands": raw["unmodelled_commands"],
+            "channel": ctrl.get("id", "Channel 0"), "energy_pJ": total, "domain_energy_pJ": domains.tolist(),
+            "commands": channel["counts"], "unmodelled_commands": unmodelled,
             "refresh_due": (int(refresh["refresh_due"]) - int(old_refresh["refresh_due"])
                             if "refresh_due" in refresh else None),
             "refresh_enqueued": (int(refresh["refresh_enqueued"]) - int(old_refresh["refresh_enqueued"])
@@ -241,7 +272,7 @@ def allocate_power(snapshot, previous, elapsed, base_power):
         })
 
     if not np.isclose(mesh_pJ.sum(), sum(component_pJ.values()), rtol=1e-9, atol=1e-5):
-        raise RuntimeError("Thermal allocation does not conserve Ayna energy")
+        raise RuntimeError("Thermal allocation does not conserve DRAM energy")
     component_W = {key: value * 1e-12 / elapsed for key, value in component_pJ.items()}
     component_W["base_die"] = base_power
     return mesh_pJ.reshape(8, 4) * 1e-12 / elapsed, commands.reshape(7, 8, 4), component_W, channel_epochs
@@ -279,12 +310,19 @@ def run_simulation(
         cfg.setdefault(section, {}).update(overrides)
     sim_cfg = cfg["simulation"]
     trace = project_path(trace_override or sim_cfg["trace"])
+    power_cfg = cfg.get("power", {})
+    model = power_cfg.get("model", "ayna")
+    if model not in POWER_SCHEMAS:
+        raise ValueError(f"Unknown power model: {model}")
     output = project_path(output_csv_override or sim_cfg["output_csv"])
+    if model == "legacy" and output_csv_override is None:
+        output = output.with_stem(f"{output.stem}_legacy")
     output.parent.mkdir(parents=True, exist_ok=True)
     if command_trace is not None:
         command_trace = project_path(command_trace)
         command_trace.parent.mkdir(parents=True, exist_ok=True)
-    epoch_count = epochs_override if epochs_override is not None else sim_cfg.get("num_epochs", 50)
+    default_epochs = LEGACY_EPOCHS if model == "legacy" else sim_cfg.get("num_epochs", 50)
+    epoch_count = epochs_override if epochs_override is not None else default_epochs
     epoch_ticks = epoch_cycles_override if epoch_cycles_override is not None else sim_cfg.get("epoch_cycles", 50_000)
     mode = sim_cfg.get("mode", "sustained")
     channels = sim_cfg.get("channels", 1)
@@ -296,15 +334,23 @@ def run_simulation(
     stock, dram, energy_scale = make_dram(dram_cfg)
     folded = dram_cfg.get("folded_banks", False)
     folded_placement = folded and not dram_cfg.get("stock_placement", False)
-    base_power = float(cfg.get("power", {}).get("base_die_W", HBM4FoldedBanks.P_BASE_DIE_W if folded else 0.0))
+    base_power = float(power_cfg.get("base_die_W", HBM4FoldedBanks.P_BASE_DIE_W if folded else 0.0))
     if not np.isfinite(base_power) or base_power < 0:
         raise ValueError("base_die_W must be finite and nonnegative")
-    power_cfg = cfg.get("power", {})
-    pattern = ramulator.power.DataPattern(**power_cfg["data_pattern"]) if "data_pattern" in power_cfg else None
-    power = ramulator.power.ayna_power(data_pattern=pattern, **power_cfg.get("overrides", {}))
-    power, calibration = calibrate_activation(stock, dram, power, energy_scale)
+    power = legacy = calibration = None
+    if model == "ayna":
+        pattern = ramulator.power.DataPattern(**power_cfg["data_pattern"]) if "data_pattern" in power_cfg else None
+        power = ramulator.power.ayna_power(data_pattern=pattern, **power_cfg.get("overrides", {}))
+        power, calibration = calibrate_activation(stock, dram, power, energy_scale)
+    else:
+        # A CLI model switch can reuse configurations containing Ayna settings.
+        power_cfg.pop("data_pattern", None)
+        power_cfg.pop("overrides", None)
+        legacy = legacy_power_config(dram_cfg.get("standard", "HBM4").upper(), energy_scale)
     policy = cfg.get("policy", {})
     config = native_config(dram, power, policy, folded_placement, channels, command_trace)
+    record_latency = sim_cfg.get("record_latency", True)
+    config["record_latency"] = record_latency
     timing = resolved_timing(dram)
     seconds_per_tick = timing["tCK_ps"] * 1e-12
     epoch_seconds = epoch_ticks * seconds_per_tick
@@ -332,7 +378,8 @@ def run_simulation(
     trace_metadata = trace.with_suffix(".meta.json")
     if trace_metadata.exists():
         trace_info["generator"] = json.loads(trace_metadata.read_text())
-    print(f"{run_name} / {trace.name}: {mode}, {epoch_ticks} ticks per epoch ({epoch_seconds:g} s), {channels} channel(s)")
+    print(f"{run_name} / {trace.name}: {model}, {mode}, {epoch_count} epochs of "
+          f"{epoch_ticks} ticks ({epoch_seconds:g} s each), {channels} channel(s)")
 
     with TemporaryDirectory(prefix=".hbm-", dir=output.parent) as temp:
         tmp_csv = Path(temp) / output.name
@@ -347,7 +394,7 @@ def run_simulation(
                 elapsed_ticks = current["tick"] - previous["tick"]
                 elapsed = elapsed_ticks * seconds_per_tick
                 mesh_W, command_weights, component_W, channel_epochs = allocate_power(
-                    current, previous, elapsed, base_power,
+                    current, previous, elapsed, base_power, legacy,
                 )
                 temps = solver.step(mesh_W, base_power=base_power, dt=elapsed).copy()
                 next_temp = float(temps.max())
@@ -355,7 +402,8 @@ def run_simulation(
                 if next_temp >= config["warm"]:
                     above_threshold += elapsed
                 sim.temperatures(temps)
-                latency_hist.update(dict(current["latencies"]))
+                if record_latency:
+                    latency_hist.update(dict(current["latencies"]))
                 for component, power_W in component_W.items():
                     powers_J[component] += power_W * elapsed
                 reads, writes = (current[key] - previous[key] for key in ("reads", "writes"))
@@ -387,24 +435,23 @@ def run_simulation(
             if mode == "fixed-work" and not current["done"]:
                 raise RuntimeError(f"Fixed-work replay did not finish and drain within {epoch_count} epochs")
         completed = current["reads"] + current["writes"]
-        if sum(latency_hist.values()) != completed:
+        if record_latency and sum(latency_hist.values()) != completed:
             raise RuntimeError("Completion histogram does not match completion counters")
         completed_bytes = completed * current["tx_bytes"]
         duration = current["tick"] * seconds_per_tick
         energy_J = sum(powers_J.values())
         manifest = {
-            "schema": "hbm-thermal-ayna-v1", "config": run_name, "trace": trace.name, "trace_info": trace_info,
+            "schema": POWER_SCHEMAS[model], "power_model": model,
+            "config": run_name, "trace": trace.name, "trace_info": trace_info,
             "revisions": {"project": revision(PROJECT_ROOT), "ramulator": revision(RAMULATOR_ROOT),
                           "hbm_power": revision(PROJECT_ROOT / "submodules/HBM-Power")},
             "implementation_sha256": implementation_digest(),
             "resolved_config": cfg, "timing_ticks": timing, "seconds_per_tick": seconds_per_tick,
             "mode": mode, "channels": channels, "arrival_interval_ticks": interval,
+            "latency_recorded": record_latency,
             "initial_mesh_C": initial.tolist(), "warmup_ticks": 0,
             "epochs": len(epoch_stats), "epoch_ticks": epoch_ticks, "measurement_ticks": current["tick"],
-            "duration_s": duration, "activation_calibration": calibration,
-            "ayna_electrical": {key: value for key, value in ayna_stats(controllers(current)[0]).items()
-                                if key.startswith("iDD") or key in ("vDD", "vDDQ")},
-            "ayna_power_config": power, "energy_J": energy_J, "energy_components_J": powers_J,
+            "duration_s": duration, "energy_J": energy_J, "energy_components_J": powers_J,
             "peak_temp_C": peak, "time_at_or_above_warm_s": above_threshold,
             "trace_requests": current["trace_requests"], "accepted_requests": current["accepted"],
             "completed_reads": current["reads"], "completed_writes": current["writes"],
@@ -415,6 +462,14 @@ def run_simulation(
             "edp_J_s": energy_J * duration if mode == "fixed-work" else None,
             "epoch_stats": epoch_stats,
         }
+        if legacy is None:
+            manifest.update(
+                activation_calibration=calibration, ayna_power_config=power,
+                ayna_electrical={key: value for key, value in ayna_stats(controllers(current)[0]).items()
+                                 if key.startswith("iDD") or key in ("vDD", "vDDQ")},
+            )
+        else:
+            manifest["legacy_power_config"] = legacy
         for label, quantile in (("latency_median_ns", 50), ("latency_p95_ns", 95)):
             ticks = percentile_ticks(latency_hist, quantile)
             manifest[label] = ticks * seconds_per_tick * 1e9 if ticks is not None else None
@@ -429,6 +484,10 @@ def run_simulation(
 
 def add_workload_arguments(parser):
     parser.add_argument("--mode", choices=("sustained", "fixed-work"))
+    parser.add_argument("--power-model", choices=tuple(POWER_SCHEMAS),
+                        help="Use live Ayna power or the historical command-count model (legacy)")
+    parser.add_argument("--no-latency", dest="record_latency", action="store_false", default=None,
+                        help="Skip per-request latency statistics to reduce memory and runtime")
     parser.add_argument("--channels", type=int, help="Number of instantiated HBM channels")
     parser.add_argument("--request-limit", type=int, help="Use at most this many requests per trace")
     parser.add_argument("--arrival-interval", type=int, help="Offered ticks between requests")
@@ -444,13 +503,14 @@ def add_workload_arguments(parser):
 def workload_overrides(args):
     candidates = {
         "simulation": {"mode": args.mode, "channels": args.channels, "request_limit": args.request_limit,
-                       "arrival_interval_ticks": args.arrival_interval},
+                       "arrival_interval_ticks": args.arrival_interval,
+                       "record_latency": args.record_latency},
         "thermal": {"initial_hotspot_C": args.hotspot_temp},
         "policy": {"temperature_refresh": args.adaptive_refresh,
                    "temperature_scheduler": args.temperature_scheduler},
         "dram": {"activation_energy_scale": args.activation_scale, "stock_timing": args.stock_timing,
                  "stock_placement": args.stock_placement},
-        "power": {"base_die_W": args.base_die_power},
+        "power": {"base_die_W": args.base_die_power, "model": args.power_model},
     }
     return {section: {key: value for key, value in settings.items() if value is not None}
             for section, settings in candidates.items() if any(value is not None for value in settings.values())}
@@ -460,10 +520,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--trace")
-    parser.add_argument("--epochs", type=int, help="Maximum epochs; fixed-work runs must finish within it")
+    parser.add_argument("--epochs", type=int, help=f"Maximum epochs (legacy default: {LEGACY_EPOCHS})")
     parser.add_argument("--epoch-cycles", type=int, help="Controller ticks per epoch")
     parser.add_argument("--output-csv")
-    parser.add_argument("--command-trace", help="Ramulator command CSV prefix for standalone Ayna replay")
+    parser.add_argument("--command-trace", help="Prefix for recording issued commands to CSV")
     add_workload_arguments(parser)
     args = parser.parse_args()
     run_simulation(

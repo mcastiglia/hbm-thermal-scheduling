@@ -39,6 +39,10 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS_DIR = os.path.join(PROJECT_ROOT, "results")
 DEFAULT_CSV = os.path.join(RESULTS_DIR, "ablation_results.csv")
 AYNA_CSV = os.path.join(RESULTS_DIR, "ablation_ayna.csv")
+NATIVE_POWER_MODELS = {
+    "hbm-thermal-ayna-v1": "the Ayna power model",
+    "hbm-thermal-legacy-v1": "the legacy command-count power model",
+}
 
 def get_warm_threshold(config_name="config4_full_synergy"):
     config_path = os.path.join(
@@ -133,6 +137,17 @@ CHART_STYLES = """
 .temperature-heatmap table { margin: .5rem 0; font-size: .75rem; }
 """
 
+def matched_power(base, policy):
+    base_settings = {key: value for key, value in base["resolved_config"].get("power", {}).items() if key != "model"}
+    policy_settings = {key: value for key, value in policy["resolved_config"].get("power", {}).items() if key != "model"}
+    return (
+        base["schema"] == policy["schema"]
+        and base.get("ayna_power_config") == policy.get("ayna_power_config")
+        and base.get("legacy_power_config") == policy.get("legacy_power_config")
+        and base_settings == policy_settings
+    )
+
+
 def matched_runs(base, policy):
     return base and policy and (
         base["trace_info"]["sha256"] == policy["trace_info"]["sha256"]
@@ -142,8 +157,7 @@ def matched_runs(base, policy):
         ))
         and (base["mode"] == "fixed-work" or base["measurement_ticks"] == policy["measurement_ticks"])
         and base["timing_ticks"] == policy["timing_ticks"]
-        and base["ayna_power_config"] == policy["ayna_power_config"]
-        and base["resolved_config"].get("power", {}) == policy["resolved_config"].get("power", {})
+        and matched_power(base, policy)
         and all(
             base["resolved_config"].get("thermal", {}).get(key, default)
             == policy["resolved_config"].get("thermal", {}).get(key, default)
@@ -1211,9 +1225,11 @@ def build_html_report(svg1: str, svg2: str, svg3: str, svg4: str, svg5: str, edp
 def native_manifest(csv_file):
     source = Path(csv_file).with_suffix(".manifest.json")
     payload = json.loads(source.read_text())
-    if payload["schema"] != "hbm-thermal-ayna-v1":
+    if payload["schema"] not in NATIVE_POWER_MODELS:
         raise ValueError(f"Unsupported manifest schema in {source}")
     runs = payload.get("runs", [payload])
+    if any(run["schema"] != payload["schema"] for run in runs):
+        raise ValueError(f"Inconsistent power models in {source}")
     result = {(run["config"], run["trace"]): run for run in runs}
     if len(result) != len(runs):
         raise ValueError(f"Duplicate configuration and workload in {source}")
@@ -1230,6 +1246,7 @@ def build_native_report(data, runs, threshold, out_html, replicates=()):
     effects = []
     if set(runs) != {(config, trace) for config, traces in data.items() for trace in traces}:
         raise ValueError("CSV and manifest contain different configuration/trace pairs")
+    power_model = NATIVE_POWER_MODELS[next(iter(runs.values()))["schema"]]
     for (config, trace), run in sorted(runs.items()):
         records = data.get(config, {}).get(trace, [])
         if len(records) != run["epochs"] or [item["epoch"] for item in records] != list(range(run["epochs"])):
@@ -1254,7 +1271,7 @@ def build_native_report(data, runs, threshold, out_html, replicates=()):
         for repeat in replicates:
             candidate = repeat.get((config, trace))
             control = repeat.get((baseline, trace))
-            if matched_runs(control, candidate) and candidate["mode"] == run["mode"] and all(
+            if matched_runs(control, candidate) and matched_power(candidate, run) and candidate["mode"] == run["mode"] and all(
                 candidate[key] == run[key] for key in ("channels", "arrival_interval_ticks", "initial_mesh_C", "trace_requests")
             ):
                 per_seed[candidate["trace_info"]["sha256"]] = candidate["peak_temp_C"] - control["peak_temp_C"]
@@ -1287,10 +1304,10 @@ th {{ background: #f1f5f9; }}
 {CHART_STYLES}
 </style>
 <h1>HBM thermal ablations</h1>
-<p>Ramulator 2.1 command simulation with Ayna energy and a spatial RC thermal model.</p>
+<p>Ramulator 2.1 command simulation with {power_model} and a spatial RC thermal model.</p>
 <section><h2>Epoch telemetry</h2>{charts}</section>
 <section><h2>Completed-work metrics</h2>{metrics}
-<p>EDP is reported for drained fixed-work runs. Ayna energy and the separate base-die contribution are combined in the energy totals.</p></section>
+<p>EDP is reported for drained fixed-work runs. Energy totals include DRAM energy and the base-die contribution.</p></section>
 <section><h2>Thermal policy effects</h2>{contrasts}
 <p>Each difference is the thermal-policy run minus its matched fixed-policy run.</p></section>
 </html>
@@ -1326,7 +1343,7 @@ def main():
         build_native_report(data, runs, warm, html_path, [native_manifest(path) for path in args.replicates])
         if warm is not None:
             generate_fig2_tj_trajectory(data, fig2_path, warm_threshold_C=warm)
-        print(f"Interactive Ayna report saved to {html_path}")
+        print(f"Interactive report saved to {html_path}")
         return
 
     print(f"Generating Figure 1: Power Breakdown (Dynamic Scaling)...")

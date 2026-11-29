@@ -26,6 +26,7 @@ sustained_ticks=400000
 fixed_requests=50000
 fixed_epochs=500
 fixed_ticks=250000
+power_args=()
 case "${1:-}" in
     '') ;;
     --smoke)
@@ -36,15 +37,24 @@ case "${1:-}" in
         fixed_epochs=20
         fixed_ticks=1000
         ;;
+    --fast)
+        trace_count=10000
+        sustained_epochs=10
+        sustained_ticks=50000
+        fixed_requests=2000
+        fixed_epochs=20
+        fixed_ticks=50000
+        power_args=(--power-model legacy)
+        ;;
     *)
-        printf 'Usage: sbatch scripts/run_thermal_study.slurm [--smoke]\n' >&2
+        printf 'Usage: sbatch scripts/run_thermal_study.slurm [--smoke|--fast]\n' >&2
         exit 2
         ;;
 esac
 
 "$python_bin" -u scripts/gen_traces.py --seed "$seed" --count "$trace_count" --outdir "$output/traces"
 traces=("$output/traces/stream.trace" "$output/traces/gups.trace" "$output/traces/llm_kvcache.trace")
-common=(--jobs "$workers" --hotspot-temp 78 --traces "${traces[@]}")
+common=(--jobs "$workers" --hotspot-temp 78 "${power_args[@]}" --traces "${traces[@]}")
 
 # Matched physical duration for temperature and sustained-bandwidth comparisons.
 "$python_bin" -u scripts/run_ablation.py "${common[@]}" --mode sustained \

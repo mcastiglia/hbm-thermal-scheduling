@@ -1,4 +1,4 @@
-"""Run the six-configuration Ramulator/Ayna ablation matrix."""
+"""Run the six-configuration Ramulator ablation matrix."""
 
 import os
 import sys
@@ -16,7 +16,8 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from scripts.run_simulation import (
-    CSV_COLUMNS, add_workload_arguments, run_simulation, workload_overrides, write_json,
+    CSV_COLUMNS, LEGACY_EPOCHS, POWER_SCHEMAS, add_workload_arguments, run_simulation,
+    workload_overrides, write_json,
 )
 
 
@@ -64,15 +65,24 @@ def _simulation_worker(task: Dict[str, Any]) -> Tuple[str, bool, float, str]:
 
 
 def run_full_ablation(
-    epochs: int = 50,
+    epochs: Optional[int] = None,
     epoch_cycles: int = 50000,
-    output_csv: str = "results/ablation_ayna.csv",
+    output_csv: Optional[str] = None,
     config_filter: Optional[List[str]] = None,
     append: bool = False,
     jobs: int = 1,
     overrides=None,
     trace_paths=None,
 ):
+    overrides = overrides or {}
+    power = overrides.get("power", {})
+    model = power.get("model", "ayna")
+    schema = POWER_SCHEMAS[model]
+    overrides = {**overrides, "power": {**power, "model": model}}
+    if epochs is None:
+        epochs = LEGACY_EPOCHS if model == "legacy" else 50
+    if output_csv is None:
+        output_csv = f"results/ablation_{model}.csv"
     if not os.path.isabs(output_csv):
         output_csv = os.path.join(PROJECT_ROOT, output_csv)
 
@@ -93,6 +103,7 @@ def run_full_ablation(
     print(f"  Traces:       {len(active_traces)} {[t[0] for t in active_traces]}")
     print(f"  Total Runs:   {total_runs}")
     print(f"  Parallel Jobs:{actual_jobs} worker processes (Multithreaded / Multiprocess)")
+    print(f"  Power model:  {model}")
     print(f"  Epochs / Run: {epochs}")
     print(f"  Cycles/Epoch: {epoch_cycles:,}")
     print(f"  Output CSV:   {output_csv} ({'APPEND' if append else 'OVERWRITE'})")
@@ -144,11 +155,13 @@ def run_full_ablation(
             writer.writerow(CSV_COLUMNS)
             if append and output.exists():
                 previous = json.loads(sidecar.read_text())
+                if previous["schema"] != schema:
+                    raise ValueError("Append requires results from the same power model")
                 runs += previous["runs"]
                 with output.open(newline="") as source:
                     reader = csv.reader(source)
                     if tuple(next(reader)) != CSV_COLUMNS:
-                        raise ValueError("Append requires an existing Ayna-format ablation")
+                        raise ValueError("Append requires an existing native-format ablation")
                     writer.writerows(reader)
             pairs = {(run["config"], run["trace"]) for run in runs}
             for task in tasks:
@@ -170,7 +183,7 @@ def run_full_ablation(
                         raise ValueError(f"Incomplete or duplicate epoch/layer data for {pair}")
                     writer.writerows(rows)
                     total_records += len(rows)
-        write_json(staged_sidecar, {"schema": "hbm-thermal-ayna-v1", "runs": runs})
+        write_json(staged_sidecar, {"schema": schema, "power_model": model, "runs": runs})
         os.replace(staged, output)
         os.replace(staged_sidecar, sidecar)
 
@@ -189,8 +202,7 @@ def main():
     parser.add_argument(
         "--epochs",
         type=int,
-        default=50,
-        help="Number of epochs per simulation run (default: 50)",
+        help=f"Maximum epochs per run (Ayna: 50, legacy: {LEGACY_EPOCHS})",
     )
     parser.add_argument(
         "--epoch-cycles",
@@ -201,8 +213,7 @@ def main():
     parser.add_argument(
         "--output",
         type=str,
-        default="results/ablation_ayna.csv",
-        help="Consolidated CSV path (default: results/ablation_ayna.csv)",
+        help="Consolidated CSV path (default: results/ablation_<power-model>.csv)",
     )
     parser.add_argument(
         "--configs",
