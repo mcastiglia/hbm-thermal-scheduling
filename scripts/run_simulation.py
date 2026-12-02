@@ -326,11 +326,13 @@ def run_simulation(
     epoch_ticks = epoch_cycles_override if epoch_cycles_override is not None else sim_cfg.get("epoch_cycles", 50_000)
     mode = sim_cfg.get("mode", "sustained")
     channels = sim_cfg.get("channels", 1)
+    stack_channels = int(sim_cfg.get("stack_channels", channels))
     interval = sim_cfg.get("arrival_interval_ticks", 1)
     limit = sim_cfg.get("request_limit", 0)
     thermal_scale = float(sim_cfg.get("thermal_scale", 1.0))
-    if mode not in ("fixed-work", "sustained") or min(epoch_count, epoch_ticks, channels, interval) < 1 or limit < 0 or thermal_scale < 1.0 or not np.isfinite(thermal_scale):
+    if mode not in ("fixed-work", "sustained") or min(epoch_count, epoch_ticks, channels, stack_channels, interval) < 1 or limit < 0 or thermal_scale < 1.0 or not np.isfinite(thermal_scale):
         raise ValueError("Use positive epoch/count/channel/arrival settings, thermal_scale >= 1, and a nonnegative request limit")
+    power_scale = stack_channels / channels
     dram_cfg = cfg["dram"]
     stock, dram, energy_scale = make_dram(dram_cfg)
     folded = dram_cfg.get("folded_banks", False)
@@ -401,6 +403,9 @@ def run_simulation(
                 mesh_W, command_weights, component_W, channel_epochs = allocate_power(
                     current, previous, elapsed, base_power, legacy,
                 )
+                if power_scale != 1.0:
+                    mesh_W = mesh_W * power_scale
+                    component_W = {k: (v if k == "base_die" else v * power_scale) for k, v in component_W.items()}
                 temps = solver.step(mesh_W, base_power=base_power, dt=thermal_elapsed).copy()
                 next_temp = float(temps.max())
                 peak = max(peak, next_temp)
@@ -498,6 +503,8 @@ def add_workload_arguments(parser):
     parser.add_argument("--no-latency", dest="record_latency", action="store_false", default=None,
                         help="Skip per-request latency statistics to reduce memory and runtime")
     parser.add_argument("--channels", type=int, help="Number of instantiated HBM channels")
+    parser.add_argument("--stack-channels", type=int,
+                        help="Scale single/few-channel power to represent an N-channel HBM stack (e.g., 8)")
     parser.add_argument("--request-limit", type=int, help="Use at most this many requests per trace")
     parser.add_argument("--arrival-interval", type=int, help="Offered ticks between requests")
     parser.add_argument("--thermal-scale", type=float,
@@ -513,7 +520,8 @@ def add_workload_arguments(parser):
 
 def workload_overrides(args):
     candidates = {
-        "simulation": {"mode": args.mode, "channels": args.channels, "request_limit": args.request_limit,
+        "simulation": {"mode": args.mode, "channels": args.channels, "stack_channels": args.stack_channels,
+                       "request_limit": args.request_limit,
                        "arrival_interval_ticks": args.arrival_interval,
                        "thermal_scale": args.thermal_scale,
                        "record_latency": args.record_latency},
