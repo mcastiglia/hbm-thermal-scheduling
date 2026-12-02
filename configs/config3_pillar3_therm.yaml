@@ -25,5 +25,7 @@ thermal:
 policy:
   temperature_scheduler: true
   temperature_refresh: false
+  tpamap_remap: true
+  thermal_throttle: true
   threshold_warm_C: 70.0
   threshold_hot_C: 80.0

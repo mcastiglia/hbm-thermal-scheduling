@@ -32,24 +32,77 @@ class ThermalRefresh;
 
 struct ThermalState {
   bool folded;
+  bool tpamap;
+  bool throttle;
   double warm;
   double hot;
   double hysteresis;
   Clk_t max_wait;
   Mesh temperatures{};
   std::array<int, nodes> bands{};
+  std::array<int, nodes> remap_table{};
+  double peak_temp = 0.0;
   size_t generation = 0;
   std::unordered_map<ControllerBase*, ThermalRefresh*> refresh_managers;
 
   void update(const double* mesh) {
+    peak_temp = mesh[0];
     for (int i = 0; i < nodes; ++i) {
       if (!std::isfinite(mesh[i])) throw std::invalid_argument("non-finite temperature");
       temperatures[i] = mesh[i];
+      peak_temp = std::max(peak_temp, mesh[i]);
       const bool hot_band = mesh[i] >= hot - (bands[i] == 2 ? hysteresis : 0);
       const bool warm_band = mesh[i] >= warm - (bands[i] >= 1 ? hysteresis : 0);
       bands[i] = hot_band ? 2 : warm_band ? 1 : 0;
     }
+    if (tpamap) {
+      update_tpamap();
+    } else {
+      for (int i = 0; i < nodes; ++i) remap_table[i] = i;
+    }
     ++generation;
+  }
+
+  void update_tpamap() {
+    // Rank all 32 physical nodes from coolest to hottest (tie-break: higher layer = closer to heatsink).
+    std::array<int, nodes> order{};
+    for (int i = 0; i < nodes; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+      if (std::abs(temperatures[a] - temperatures[b]) > 1e-6)
+        return temperatures[a] < temperatures[b];
+      return (a / regions) > (b / regions);  // Prefer upper layers closer to heatsink
+    });
+
+    // Clear remaps that have cooled below (warm - hysteresis), keep others if still beneficial.
+    std::array<bool, nodes> dst_used{};
+    for (int src = 0; src < nodes; ++src) {
+      int dst = remap_table[src];
+      if (dst != src) {
+        if (temperatures[src] < warm - hysteresis || temperatures[dst] >= temperatures[src] - 0.5) {
+          remap_table[src] = src;
+        } else {
+          dst_used[dst] = true;
+        }
+      }
+    }
+
+    // Greedily map hottest unmapped nodes (>= warm) to coolest available nodes.
+    size_t cool_idx = 0;
+    for (int r = nodes - 1; r >= 0; --r) {
+      int src = order[r];
+      if (temperatures[src] < warm) break;
+      if (remap_table[src] != src) continue;
+      while (cool_idx < nodes && (dst_used[order[cool_idx]] || order[cool_idx] == src)) {
+        ++cool_idx;
+      }
+      if (cool_idx >= nodes) break;
+      int dst = order[cool_idx];
+      if (temperatures[src] - temperatures[dst] >= 0.5) {
+        remap_table[src] = dst;
+        dst_used[dst] = true;
+        ++cool_idx;
+      }
+    }
   }
 };
 
@@ -105,17 +158,24 @@ class ThermalScheduler : public IScheduler, public Implementation {
         ctrl->m_clk - best->arrive >= state->max_wait ||
         !ctrl->check_timing(best->command, best->addr_vec)) return best;
 
-    int coolest = state->bands[layout->node(best->addr_vec)];
+    const int best_node = layout->node(best->addr_vec);
+    int coolest = state->bands[best_node];
+    double coolest_temp = state->temperatures[best_node];
     if (!coolest) return best;
     const bool row_hit = best->command == best->final_command;
     for (auto candidate = buffer.begin(); candidate != buffer.end(); ++candidate) {
       if (candidate->type_id < 0 || (candidate->command == candidate->final_command) != row_hit ||
           (filter && !filter(*candidate))) continue;
-      const int band = state->bands[layout->node(candidate->addr_vec)];
-      if ((band < coolest || (band == coolest && candidate->arrive < best->arrive)) &&
-          ctrl->check_timing(candidate->command, candidate->addr_vec)) {
+      const int c_node = layout->node(candidate->addr_vec);
+      const int band = state->bands[c_node];
+      const double c_temp = state->temperatures[c_node];
+      const bool cooler = (band < coolest) ||
+                          (band == coolest && c_temp < coolest_temp - 0.25) ||
+                          (band == coolest && std::abs(c_temp - coolest_temp) <= 0.25 && candidate->arrive < best->arrive);
+      if (cooler && ctrl->check_timing(candidate->command, candidate->addr_vec)) {
         best = candidate;
         coolest = band;
+        coolest_temp = c_temp;
       }
     }
     return best;
@@ -527,10 +587,13 @@ class EpochDriver {
   uint64_t accepted = 0;
   uint64_t read_done = 0;
   uint64_t write_done = 0;
+  uint64_t remapped_epoch = 0;
   bool repeat;
   bool record_latency;
+  bool hbm4_mode = true;
   bool has_pending = false;
   bool dep_blocked = false;
+  bool pending_remapped = false;
   Request pending_req{AddrVec_t(7, 0), Request::Type::Read};
   Addr_t pending_key = 0;
   bool pending_write = false;
@@ -598,6 +661,11 @@ class EpochDriver {
   }
 
   inline void offer_request() {
+    if (state.throttle && state.peak_temp >= state.hot) {
+      // Proportional duty-cycle pacing above hot threshold to cap peak Tj while preserving high BW.
+      const uint64_t mask = (state.peak_temp >= state.hot + 2.0) ? 3ULL : 7ULL;
+      if ((static_cast<uint64_t>(clock) & mask) == 0ULL) return;
+    }
     if (!has_pending) {
       if (!repeat && accepted == trace.size()) return;
       const Clk_t arrival = static_cast<Clk_t>(accepted) * interval;
@@ -614,6 +682,45 @@ class EpochDriver {
       pending_arrival = arrival;
       pending_req.type_id = entry.type;
       for (size_t i = 0; i < 7; ++i) pending_req.addr_vec[i] = entry.addr[i];
+      pending_remapped = false;
+
+      if (state.tpamap) {
+        const int sid = entry.addr[2];
+        const int bg = entry.addr[3];
+        const int bk = entry.addr[4];
+        const int row = entry.addr[5];
+        const int quad = hbm4_mode ? (bg * 2 + bk / 4) : bg;
+        const int layer = state.folded ? ((sid * 4 + bg * 8 + bk + row / 2048) % layers)
+                                       : ((sid * 4 + quad) % layers);
+        const int src_node = layer * regions + quad;
+        const int dst_node = state.remap_table[src_node];
+        if (dst_node != src_node) {
+          const int dst_layer = dst_node / regions;
+          const int dst_quad = dst_node % regions;
+          if (hbm4_mode) {
+            const int dst_bg = dst_quad / 2;
+            if (!state.folded) {
+              pending_req.addr_vec[2] = dst_layer / 4;
+              pending_req.addr_vec[3] = dst_bg;
+              pending_req.addr_vec[4] = (dst_quad % 2) * 4 + (bk % 4);
+            } else {
+              const int sub = row / 2048;
+              const int base_bk = (dst_quad % 2) * 4;
+              const int target_mod = ((dst_layer - sub) % layers + layers) % layers;
+              const int dst_bk = base_bk + ((target_mod - base_bk) & 3);
+              const int dst_sid = (((dst_bk + sub) & 7) == dst_layer) ? 0 : 1;
+              pending_req.addr_vec[2] = dst_sid;
+              pending_req.addr_vec[3] = dst_bg;
+              pending_req.addr_vec[4] = dst_bk;
+            }
+          } else {
+            pending_req.addr_vec[2] = dst_layer / 4;
+            pending_req.addr_vec[3] = dst_quad;
+          }
+          pending_remapped = true;
+        }
+      }
+
       pending_req.addr = entry.key;
       pending_req.size_bytes = memory->get_tx_bytes();
       pending_req.callback = [this, write, arrival](Request& completed) {
@@ -627,6 +734,7 @@ class EpochDriver {
     }
     if (!memory->send(pending_req)) return;
     has_pending = false;
+    if (pending_remapped) ++remapped_epoch;
     in_flight.insert(pending_key, pending_write);
     ++accepted;
   }
@@ -640,11 +748,14 @@ class EpochDriver {
     writes_ring.resize(256);
     state = {
         root["folded"].as(false),
+        root["tpamap"].as(false),
+        root["throttle"].as(false),
         root["warm"].as(70.0),
         root["hot"].as(80.0),
         root["hysteresis"].as(0.5),
         root["max_wait"].as<Clk_t>(512),
     };
+    for (int i = 0; i < nodes; ++i) state.remap_table[i] = i;
     if (interval < 1 || state.max_wait < 1 || state.hot <= state.warm ||
         state.hysteresis < 0 || state.hysteresis >= state.hot - state.warm) {
       throw std::invalid_argument("invalid offered interval or thermal policy settings");
@@ -665,6 +776,7 @@ class EpochDriver {
     memory->connect_frontend(frontend.get());
     if (channels.empty()) throw std::runtime_error("Ramulator has no telemetry channels");
     const auto& spec = *channels.front()->ctrl->m_device.m_spec;
+    hbm4_mode = (spec.standard_name == "HBM4");
     write_latency = spec.get_timing_value("nCWL") + spec.get_timing_value("nBL");
     load_trace(path, limit);
   }
@@ -673,7 +785,10 @@ class EpochDriver {
     memory->finalize();
   }
 
-  void temperatures(const double* mesh) { state.update(mesh); }
+  void temperatures(const double* mesh) {
+    state.update(mesh);
+    if (state.tpamap) has_pending = false;
+  }
   inline bool done() const { return !repeat && accepted == trace.size() && in_flight.empty(); }
 
   std::string advance(Clk_t ticks) {
@@ -695,7 +810,9 @@ class EpochDriver {
         << ",\"trace_requests\":" << trace.size() << ",\"done\":" << (done() ? "true" : "false")
         << ",\"accepted\":" << accepted << ",\"reads\":" << read_done
         << ",\"writes\":" << write_done << ",\"outstanding\":" << accepted - read_done - write_done
+        << ",\"remapped_accesses\":" << remapped_epoch
         << ",\"stats\":";
+    remapped_epoch = 0;
     json(out, memory->collect_stats());
     out << ",\"channels\":";
     json_array(out, channels, [&](auto* channel) {

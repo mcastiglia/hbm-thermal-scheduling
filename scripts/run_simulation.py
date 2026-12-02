@@ -141,7 +141,9 @@ def native_config(dram, power, policy, folded, channels, record_path=None, *, cl
             ctrl["refresh_manager"] = {"impl": "ThermalAllBank"}
     return {
         "frontend": {"impl": "External", "clock_ratio": 1}, "memory_system": memory,
-        "folded": folded, "warm": policy.get("threshold_warm_C", 70.0),
+        "folded": folded, "tpamap": policy.get("tpamap_remap", False),
+        "throttle": policy.get("thermal_throttle", False),
+        "warm": policy.get("threshold_warm_C", 70.0),
         "hot": policy.get("threshold_hot_C", 80.0),
         "hysteresis": policy.get("hysteresis_C", 0.5), "max_wait": policy.get("max_wait_ticks", 512),
     }
@@ -417,7 +419,8 @@ def run_simulation(
                     ramulator_energy_J += power_W * elapsed
                 reads, writes = (current[key] - previous[key] for key in ("reads", "writes"))
                 common = {
-                    "config": run_name, "trace": trace.name, "epoch": epoch, "remapped_accesses": 0,
+                    "config": run_name, "trace": trace.name, "epoch": epoch,
+                    "remapped_accesses": current.get("remapped_accesses", 0),
                     "epoch_end_tick": current["tick"], "epoch_end_s": thermal_time_s,
                     "epoch_duration_s": thermal_elapsed, "base_power_W": base_power,
                     "completed_bytes": (reads + writes) * current["tx_bytes"],
