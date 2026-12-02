@@ -1,7 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <deque>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -59,7 +59,7 @@ struct Layout {
   explicit Layout(const ControllerBase& ctrl, bool folded)
       : hbm4(ctrl.m_device.m_spec->standard_name == "HBM4"), folded(folded) {}
 
-  int node(const AddrVec_t& addr) const {
+  inline int node(const AddrVec_t& addr) const {
     const int group = addr[3];
     const int bank = addr[4];
     const int quadrant = hbm4 ? group * 2 + bank / 4 : group;
@@ -218,11 +218,15 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
   std::vector<Mesh> open;
   std::vector<Clk_t> last_change;
   std::vector<int> signals;
+  std::vector<uint8_t> pre_or_auto;
+  std::vector<uint8_t> single_bank_cmd;
+  std::vector<std::vector<int>> pc_banks;
+  std::vector<int> all_banks;
   std::unique_ptr<Layout> layout;
   ThermalRefresh* refresh_manager{};
   bool track_bank_activity;
 
-  void accrue(int pc, Clk_t tick) {
+  inline void accrue(int pc, Clk_t tick) {
     const Clk_t elapsed = tick - last_change[pc];
     if (!elapsed) return;
     for (int i = 0; i < nodes; ++i) weights[pc][Active][i] += elapsed * open[pc][i];
@@ -242,9 +246,11 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
     open.resize(pc_count);
     coverage.resize(pc_count);
     last_change.resize(pc_count);
+    pc_banks.resize(pc_count);
     for (auto* bank : ctrl->m_device.m_bank_nodes) {
       auto addr = address_of(bank, spec.level_count);
       const int pc = addr[1];
+      const int id = static_cast<int>(banks.size());
       Mesh footprint{};
       const int count = layout->folded ? layers : 1;
       for (int fold = 0; fold < count; ++fold) {
@@ -255,14 +261,25 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
       }
       bank_coverage.push_back(footprint);
       banks.push_back({pc});
+      pc_banks[pc].push_back(id);
+      all_banks.push_back(id);
     }
     signals.resize(spec.command_count, -1);
+    pre_or_auto.resize(spec.command_count, 0);
+    single_bank_cmd.resize(spec.command_count, 0);
     const std::map<std::string, Signal> kinds{
         {"ACT", Act}, {"PREpb", Pre}, {"PREab", Pre}, {"RD", Read}, {"RDA", Read},
         {"WR", Write}, {"WRA", Write}, {"REFab", Refresh}};
     for (int i = 0; i < spec.command_count; ++i) {
-      const auto it = kinds.find(spec.command_names[i]);
+      const auto& cmd_name = spec.command_names[i];
+      const auto it = kinds.find(cmd_name);
       if (it != kinds.end()) signals[i] = it->second;
+      if (cmd_name == "PREpb" || cmd_name == "RDA" || cmd_name == "WRA") {
+        pre_or_auto[i] = 1;
+        single_bank_cmd[i] = 1;
+      } else if (cmd_name == "PREab") {
+        pre_or_auto[i] = 1;
+      }
     }
     counts.resize(spec.command_count);
   }
@@ -286,22 +303,35 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
     }
     if (!track_bank_activity && signal != Refresh) return;
 
-    // The primary matrix uses open-page RD/WR. Auto-precharge events use
-    // issue-time spatial attribution when enabled for validation.
-    const auto& name = ctrl->m_device.m_spec->command_names[req.command];
-    if (signal != Pre && signal != Refresh && name != "RDA" && name != "WRA") return;
-    const auto target = ctrl->m_device.get_target_banks(req.command, req.addr_vec);
+    const bool auto_or_pre = pre_or_auto[req.command] != 0;
+    if (!auto_or_pre && signal != Refresh) return;
+
+    if (single_bank_cmd[req.command]) {
+      const int id = ctrl->m_device.get_flat_bank_id(req.addr_vec);
+      auto& bank = banks[id];
+      if (bank.active_node >= 0) {
+        accrue(bank.pc, ctrl->m_clk);
+        weights[bank.pc][Pre][bank.active_node] += 1;
+        --open[bank.pc][bank.active_node];
+        bank.active_node = -1;
+      }
+      return;
+    }
+
+    // Channel/PC-wide command (PREab or REFab)
+    const auto& target = (pc >= 0 && static_cast<size_t>(pc) < pc_banks.size()) ? pc_banks[pc] : all_banks;
     if (target.empty()) return;
+    const double inv_target = 1.0 / static_cast<double>(target.size());
     for (int id : target) {
       auto& bank = banks[id];
       if (signal == Refresh) {
         for (int node = 0; node < nodes; ++node) {
-          weights[bank.pc][Refresh][node] += bank_coverage[id][node] / target.size();
+          weights[bank.pc][Refresh][node] += bank_coverage[id][node] * inv_target;
         }
       }
       if (bank.active_node >= 0) {
         accrue(bank.pc, ctrl->m_clk);
-        if (signal == Pre || name == "RDA" || name == "WRA")
+        if (auto_or_pre)
           weights[bank.pc][Pre][bank.active_node] += 1;
         --open[bank.pc][bank.active_node];
         bank.active_node = -1;
@@ -326,6 +356,104 @@ class EpochTelemetry : public IControllerPlugin, public Implementation {
   void reset_window() {
     for (auto& weight : weights) weight = {};
     std::fill(counts.begin(), counts.end(), 0);
+  }
+};
+
+// Flat open-addressing hash table for in-flight address dependency tracking.
+class InFlightTable {
+  struct Slot {
+    Addr_t key = 0;
+    unsigned readers = 0;
+    bool writer = false;
+    bool occupied = false;
+  };
+  std::vector<Slot> slots;
+  size_t count = 0;
+
+  static inline size_t hash_key(Addr_t k) {
+    uint64_t x = static_cast<uint64_t>(k);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return static_cast<size_t>(x);
+  }
+
+  void rehash(size_t new_cap) {
+    std::vector<Slot> old = std::move(slots);
+    slots.assign(new_cap, Slot{});
+    const size_t mask = new_cap - 1;
+    for (const auto& s : old) {
+      if (!s.occupied) continue;
+      size_t idx = hash_key(s.key) & mask;
+      while (slots[idx].occupied) idx = (idx + 1) & mask;
+      slots[idx] = s;
+    }
+  }
+
+ public:
+  InFlightTable() : slots(1024) {}
+
+  bool empty() const { return count == 0; }
+
+  bool is_blocked(Addr_t key, bool write) const {
+    const size_t mask = slots.size() - 1;
+    size_t idx = hash_key(key) & mask;
+    while (slots[idx].occupied) {
+      if (slots[idx].key == key) {
+        return write || slots[idx].writer;
+      }
+      idx = (idx + 1) & mask;
+    }
+    return false;
+  }
+
+  void insert(Addr_t key, bool write) {
+    if ((count + 1) * 2 >= slots.size()) rehash(slots.size() * 2);
+    const size_t mask = slots.size() - 1;
+    size_t idx = hash_key(key) & mask;
+    while (slots[idx].occupied) {
+      if (slots[idx].key == key) {
+        if (write) slots[idx].writer = true;
+        else ++slots[idx].readers;
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
+    slots[idx].key = key;
+    slots[idx].writer = write;
+    slots[idx].readers = write ? 0 : 1;
+    slots[idx].occupied = true;
+    ++count;
+  }
+
+  void complete(Addr_t key, bool write) {
+    const size_t mask = slots.size() - 1;
+    size_t idx = hash_key(key) & mask;
+    while (slots[idx].occupied) {
+      if (slots[idx].key == key) {
+        if (write) slots[idx].writer = false;
+        else --slots[idx].readers;
+        if (!slots[idx].writer && !slots[idx].readers) {
+          // Backward-shift deletion to keep probe chains tight without tombstones.
+          --count;
+          size_t empty_idx = idx;
+          size_t curr = (idx + 1) & mask;
+          while (slots[curr].occupied) {
+            size_t home = hash_key(slots[curr].key) & mask;
+            if (((curr - home) & mask) >= ((curr - empty_idx) & mask)) {
+              slots[empty_idx] = slots[curr];
+              empty_idx = curr;
+            }
+            curr = (curr + 1) & mask;
+          }
+          slots[empty_idx].occupied = false;
+        }
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
   }
 };
 
@@ -374,24 +502,25 @@ class EpochDriver {
     std::array<int, 7> addr;
     Addr_t key;
   };
-  struct InFlight {
-    unsigned readers = 0;
-    bool writer = false;
-  };
   struct WriteCompletion {
     Clk_t done;
     Clk_t arrival;
     Addr_t address;
   };
 
+  static constexpr Clk_t FAST_LATENCY_BUCKETS = 8192;
+
   ThermalState state;
   std::vector<EpochTelemetry*> channels;
   std::unique_ptr<IFrontEnd> frontend;
   std::unique_ptr<IMemorySystem> memory;
   std::vector<TraceEntry> trace;
-  std::unordered_map<Addr_t, InFlight> in_flight;
-  std::deque<WriteCompletion> writes;
-  std::map<Clk_t, uint64_t> latencies;
+  InFlightTable in_flight;
+  std::vector<WriteCompletion> writes_ring;
+  size_t writes_head = 0;
+  size_t writes_size = 0;
+  std::vector<uint64_t> fast_latencies;
+  std::unordered_map<Clk_t, uint64_t> slow_latencies;
   Clk_t clock = 0;
   Clk_t interval;
   Clk_t write_latency = 0;
@@ -400,6 +529,26 @@ class EpochDriver {
   uint64_t write_done = 0;
   bool repeat;
   bool record_latency;
+  bool has_pending = false;
+  bool dep_blocked = false;
+  Request pending_req{AddrVec_t(7, 0), Request::Type::Read};
+  Addr_t pending_key = 0;
+  bool pending_write = false;
+  Clk_t pending_arrival = 0;
+
+  inline void push_write(WriteCompletion wc) {
+    if (writes_size == writes_ring.size()) {
+      size_t new_cap = writes_ring.empty() ? 256 : writes_ring.size() * 2;
+      std::vector<WriteCompletion> next(new_cap);
+      for (size_t i = 0; i < writes_size; ++i) {
+        next[i] = writes_ring[(writes_head + i) % writes_ring.size()];
+      }
+      writes_ring = std::move(next);
+      writes_head = 0;
+    }
+    writes_ring[(writes_head + writes_size) % writes_ring.size()] = wc;
+    ++writes_size;
+  }
 
   void load_trace(const char* path, uint64_t limit) {
     std::ifstream input(path);
@@ -407,6 +556,10 @@ class EpochDriver {
     std::string line;
     size_t line_no = 0;
     const auto& spec = *channels.front()->ctrl->m_device.m_spec;
+    std::array<int, 7> level_sizes{};
+    for (size_t level = 0; level < 7; ++level) {
+      level_sizes[level] = level ? spec.get_level_size(spec.level_names[level]) : static_cast<int>(channels.size());
+    }
     while ((!limit || trace.size() < limit) && std::getline(input, line)) {
       ++line_no;
       if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
@@ -420,7 +573,7 @@ class EpochDriver {
         char separator;
         if (level && (!(parser >> separator) || separator != ','))
           throw std::runtime_error("expected comma at trace line " + std::to_string(line_no));
-        const int size = level ? spec.get_level_size(spec.level_names[level]) : channels.size();
+        const int size = level_sizes[level];
         if (!(parser >> entry.addr[level]) || entry.addr[level] < 0 || entry.addr[level] >= size)
           throw std::runtime_error("address outside DRAM geometry at trace line " + std::to_string(line_no));
         entry.key = entry.key * size + entry.addr[level];
@@ -432,42 +585,49 @@ class EpochDriver {
     if (trace.empty()) throw std::runtime_error("trace has no requests");
   }
 
-  void complete(Addr_t address, bool write, Clk_t arrival) {
-    auto it = in_flight.find(address);
-    if (write) {
-      it->second.writer = false;
-      ++write_done;
-    } else {
-      --it->second.readers;
-      ++read_done;
+  inline void complete(Addr_t address, bool write, Clk_t arrival) {
+    in_flight.complete(address, write);
+    dep_blocked = false;
+    if (write) ++write_done;
+    else ++read_done;
+    if (record_latency) {
+      const Clk_t lat = clock - arrival;
+      if (lat >= 0 && lat < FAST_LATENCY_BUCKETS) ++fast_latencies[lat];
+      else ++slow_latencies[lat];
     }
-    if (!it->second.writer && !it->second.readers) in_flight.erase(it);
-    if (record_latency) ++latencies[clock - arrival];
   }
 
-  void offer_request() {
-    if (!repeat && accepted == trace.size()) return;
-    const Clk_t arrival = static_cast<Clk_t>(accepted) * interval;
-    if (arrival > clock) return;
-    const auto& entry = trace[accepted % trace.size()];
-    const bool write = entry.type == Request::Type::Write;
-    auto existing = in_flight.find(entry.key);
-    // Serialize dependencies at the same address through data completion.
-    if (existing != in_flight.end() && (write || existing->second.writer)) return;
-    Request req(AddrVec_t(entry.addr.begin(), entry.addr.end()), entry.type);
-    req.addr = entry.key;
-    req.size_bytes = memory->get_tx_bytes();
-    req.callback = [this, write, arrival](Request& completed) {
-      if (write) {
-        writes.push_back({clock + write_latency, arrival, completed.addr});
-      } else {
-        complete(completed.addr, false, arrival);
+  inline void offer_request() {
+    if (!has_pending) {
+      if (!repeat && accepted == trace.size()) return;
+      const Clk_t arrival = static_cast<Clk_t>(accepted) * interval;
+      if (arrival > clock) return;
+      if (dep_blocked) return;
+      const auto& entry = trace[accepted % trace.size()];
+      const bool write = entry.type == Request::Type::Write;
+      if (in_flight.is_blocked(entry.key, write)) {
+        dep_blocked = true;
+        return;
       }
-    };
-    if (!memory->send(req)) return;
-    auto& flight = in_flight[entry.key];
-    if (write) flight.writer = true;
-    else ++flight.readers;
+      pending_key = entry.key;
+      pending_write = write;
+      pending_arrival = arrival;
+      pending_req.type_id = entry.type;
+      for (size_t i = 0; i < 7; ++i) pending_req.addr_vec[i] = entry.addr[i];
+      pending_req.addr = entry.key;
+      pending_req.size_bytes = memory->get_tx_bytes();
+      pending_req.callback = [this, write, arrival](Request& completed) {
+        if (write) {
+          push_write({clock + write_latency, arrival, completed.addr});
+        } else {
+          complete(completed.addr, false, arrival);
+        }
+      };
+      has_pending = true;
+    }
+    if (!memory->send(pending_req)) return;
+    has_pending = false;
+    in_flight.insert(pending_key, pending_write);
     ++accepted;
   }
 
@@ -476,6 +636,8 @@ class EpochDriver {
       : interval(interval), repeat(repeat) {
     const auto root = Config::parse_config_string(config);
     record_latency = root["record_latency"].as(true);
+    if (record_latency) fast_latencies.assign(FAST_LATENCY_BUCKETS, 0);
+    writes_ring.resize(256);
     state = {
         root["folded"].as(false),
         root["warm"].as(70.0),
@@ -512,7 +674,7 @@ class EpochDriver {
   }
 
   void temperatures(const double* mesh) { state.update(mesh); }
-  bool done() const { return !repeat && accepted == trace.size() && in_flight.empty(); }
+  inline bool done() const { return !repeat && accepted == trace.size() && in_flight.empty(); }
 
   std::string advance(Clk_t ticks) {
     const auto start = clock;
@@ -520,9 +682,10 @@ class EpochDriver {
       offer_request();
       ++clock;
       memory->tick();
-      while (!writes.empty() && writes.front().done <= clock) {
-        const auto write = writes.front();
-        writes.pop_front();
+      while (writes_size > 0 && writes_ring[writes_head].done <= clock) {
+        const auto write = writes_ring[writes_head];
+        writes_head = (writes_head + 1) % writes_ring.size();
+        --writes_size;
         complete(write.address, true, write.arrival);
       }
     }
@@ -534,9 +697,6 @@ class EpochDriver {
         << ",\"writes\":" << write_done << ",\"outstanding\":" << accepted - read_done - write_done
         << ",\"stats\":";
     json(out, memory->collect_stats());
-    out << ",\"latencies\":";
-    json_array(out, latencies, [&](const auto& item) { out << '[' << item.first << ',' << item.second << ']'; });
-    latencies.clear();
     out << ",\"channels\":";
     json_array(out, channels, [&](auto* channel) {
       channel->finish_window(clock - start);
@@ -561,6 +721,40 @@ class EpochDriver {
     out << '}';
     return out.str();
   }
+
+  std::string latency_summary_json() const {
+    if (!record_latency) return "{\"count\":0,\"p50_ticks\":null,\"p95_ticks\":null}";
+    uint64_t total = 0;
+    for (Clk_t lat = 0; lat < FAST_LATENCY_BUCKETS; ++lat) {
+      total += fast_latencies[lat];
+    }
+    for (const auto& [lat, cnt] : slow_latencies) {
+      total += cnt;
+    }
+    if (total == 0) return "{\"count\":0,\"p50_ticks\":null,\"p95_ticks\":null}";
+
+    auto find_quantile = [&](int pct) -> Clk_t {
+      uint64_t rank = (total * static_cast<uint64_t>(pct) + 99) / 100;
+      if (rank < 1) rank = 1;
+      for (Clk_t lat = 0; lat < FAST_LATENCY_BUCKETS; ++lat) {
+        if (fast_latencies[lat] >= rank) return lat;
+        rank -= fast_latencies[lat];
+      }
+      std::vector<std::pair<Clk_t, uint64_t>> tail(slow_latencies.begin(), slow_latencies.end());
+      std::sort(tail.begin(), tail.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (const auto& [lat, cnt] : tail) {
+        if (cnt >= rank) return lat;
+        rank -= cnt;
+      }
+      return 0;
+    };
+
+    const Clk_t p50 = find_quantile(50);
+    const Clk_t p95 = find_quantile(95);
+    std::ostringstream out;
+    out << "{\"count\":" << total << ",\"p50_ticks\":" << p50 << ",\"p95_ticks\":" << p95 << "}";
+    return out.str();
+  }
 };
 
 thread_local std::string result;
@@ -582,6 +776,16 @@ EpochDriver* hbm_create(const char* config, const char* trace, bool repeat, int6
 const char* hbm_advance(EpochDriver* driver, int64_t ticks) {
   try {
     result = driver->advance(ticks);
+    return result.c_str();
+  } catch (const std::exception& e) {
+    error = e.what();
+    return nullptr;
+  }
+}
+
+const char* hbm_latency_summary(EpochDriver* driver) {
+  try {
+    result = driver->latency_summary_json();
     return result.c_str();
   } catch (const std::exception& e) {
     error = e.what();

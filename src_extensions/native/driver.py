@@ -26,6 +26,8 @@ def _library():
     library.hbm_create.restype = pointer
     library.hbm_advance.argtypes = [pointer, ctypes.c_int64]
     library.hbm_advance.restype = text
+    library.hbm_latency_summary.argtypes = [pointer]
+    library.hbm_latency_summary.restype = text
     library.hbm_temperatures.argtypes = [pointer, ctypes.POINTER(ctypes.c_double)]
     library.hbm_temperatures.restype = ctypes.c_bool
     library.hbm_destroy.argtypes = [pointer]
@@ -70,6 +72,12 @@ class EpochDriver:
             for name in ("num_read_reqs_served", "num_write_reqs_served"):
                 controller[name] = int(controller[name])
         return snapshot
+
+    def latency_summary(self):
+        raw = self.library.hbm_latency_summary(self.handle)
+        if not raw:
+            raise RuntimeError(self.library.hbm_error().decode())
+        return json.loads(raw)
 
     def temperatures(self, mesh):
         mesh = np.ascontiguousarray(mesh, dtype=np.float64)

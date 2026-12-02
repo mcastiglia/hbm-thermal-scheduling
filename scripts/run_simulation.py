@@ -328,8 +328,9 @@ def run_simulation(
     channels = sim_cfg.get("channels", 1)
     interval = sim_cfg.get("arrival_interval_ticks", 1)
     limit = sim_cfg.get("request_limit", 0)
-    if mode not in ("fixed-work", "sustained") or min(epoch_count, epoch_ticks, channels, interval) < 1 or limit < 0:
-        raise ValueError("Use positive epoch/count/channel/arrival settings and a nonnegative request limit")
+    thermal_scale = float(sim_cfg.get("thermal_scale", 1.0))
+    if mode not in ("fixed-work", "sustained") or min(epoch_count, epoch_ticks, channels, interval) < 1 or limit < 0 or thermal_scale < 1.0 or not np.isfinite(thermal_scale):
+        raise ValueError("Use positive epoch/count/channel/arrival settings, thermal_scale >= 1, and a nonnegative request limit")
     dram_cfg = cfg["dram"]
     stock, dram, energy_scale = make_dram(dram_cfg)
     folded = dram_cfg.get("folded_banks", False)
@@ -360,7 +361,7 @@ def run_simulation(
     solver = RCStackSolver3D(
         r_th_layer_1d=thermal.get("r_th_layer", 0.5), c_th_layer_1d=thermal.get("c_th_layer", 0.2),
         r_th_sink_1d=thermal.get("r_th_sink", 0.5), r_th_lat=thermal.get("r_th_lat", 2.0),
-        t_amb=thermal.get("t_amb", 65.0), dt=epoch_seconds,
+        t_amb=thermal.get("t_amb", 65.0), dt=epoch_seconds * thermal_scale,
     )
     initial = np.broadcast_to(np.asarray(thermal.get("initial_temp_C", solver.t_amb), dtype=float), (8, 4)).copy()
     if "initial_hotspot_C" in thermal:
@@ -372,6 +373,8 @@ def run_simulation(
     epoch_stats = []
     peak = float(initial.max())
     above_threshold = 0.0
+    thermal_time_s = 0.0
+    ramulator_energy_J = 0.0
     powers_J = dict.fromkeys(ENERGY_NAMES, 0.0)
     with trace.open("rb") as source:
         trace_info = {"path": str(trace), "sha256": hashlib.file_digest(source, "sha256").hexdigest()}
@@ -393,24 +396,25 @@ def run_simulation(
                 current = sim.advance(epoch_ticks)
                 elapsed_ticks = current["tick"] - previous["tick"]
                 elapsed = elapsed_ticks * seconds_per_tick
+                thermal_elapsed = elapsed * thermal_scale
+                thermal_time_s += thermal_elapsed
                 mesh_W, command_weights, component_W, channel_epochs = allocate_power(
                     current, previous, elapsed, base_power, legacy,
                 )
-                temps = solver.step(mesh_W, base_power=base_power, dt=elapsed).copy()
+                temps = solver.step(mesh_W, base_power=base_power, dt=thermal_elapsed).copy()
                 next_temp = float(temps.max())
                 peak = max(peak, next_temp)
                 if next_temp >= config["warm"]:
-                    above_threshold += elapsed
+                    above_threshold += thermal_elapsed
                 sim.temperatures(temps)
-                if record_latency:
-                    latency_hist.update(dict(current["latencies"]))
                 for component, power_W in component_W.items():
-                    powers_J[component] += power_W * elapsed
+                    powers_J[component] += power_W * thermal_elapsed
+                    ramulator_energy_J += power_W * elapsed
                 reads, writes = (current[key] - previous[key] for key in ("reads", "writes"))
                 common = {
                     "config": run_name, "trace": trace.name, "epoch": epoch, "remapped_accesses": 0,
-                    "epoch_end_tick": current["tick"], "epoch_end_s": current["tick"] * seconds_per_tick,
-                    "epoch_duration_s": elapsed, "base_power_W": base_power,
+                    "epoch_end_tick": current["tick"], "epoch_end_s": thermal_time_s,
+                    "epoch_duration_s": thermal_elapsed, "base_power_W": base_power,
                     "completed_bytes": (reads + writes) * current["tx_bytes"],
                     "accepted_requests": current["accepted"] - previous["accepted"],
                     "completed_reads": reads, "completed_writes": writes,
@@ -434,11 +438,13 @@ def run_simulation(
                     break
             if mode == "fixed-work" and not current["done"]:
                 raise RuntimeError(f"Fixed-work replay did not finish and drain within {epoch_count} epochs")
+            lat_summary = sim.latency_summary() if record_latency else None
         completed = current["reads"] + current["writes"]
-        if record_latency and sum(latency_hist.values()) != completed:
+        if record_latency and lat_summary["count"] != completed:
             raise RuntimeError("Completion histogram does not match completion counters")
         completed_bytes = completed * current["tx_bytes"]
-        duration = current["tick"] * seconds_per_tick
+        ramulator_duration = current["tick"] * seconds_per_tick
+        duration = thermal_time_s
         energy_J = sum(powers_J.values())
         manifest = {
             "schema": POWER_SCHEMAS[model], "power_model": model,
@@ -448,18 +454,20 @@ def run_simulation(
             "implementation_sha256": implementation_digest(),
             "resolved_config": cfg, "timing_ticks": timing, "seconds_per_tick": seconds_per_tick,
             "mode": mode, "channels": channels, "arrival_interval_ticks": interval,
+            "thermal_scale": thermal_scale,
             "latency_recorded": record_latency,
             "initial_mesh_C": initial.tolist(), "warmup_ticks": 0,
             "epochs": len(epoch_stats), "epoch_ticks": epoch_ticks, "measurement_ticks": current["tick"],
-            "duration_s": duration, "energy_J": energy_J, "energy_components_J": powers_J,
+            "duration_s": duration, "ramulator_duration_s": ramulator_duration,
+            "energy_J": energy_J, "energy_components_J": powers_J,
             "peak_temp_C": peak, "time_at_or_above_warm_s": above_threshold,
             "trace_requests": current["trace_requests"], "accepted_requests": current["accepted"],
             "completed_reads": current["reads"], "completed_writes": current["writes"],
             "outstanding_requests": current["outstanding"], "completed_bytes": completed_bytes,
-            "completed_GB_s": completed_bytes / duration / 1e9,
-            "energy_per_completed_byte_J": energy_J / completed_bytes if completed_bytes else None,
+            "completed_GB_s": completed_bytes / ramulator_duration / 1e9,
+            "energy_per_completed_byte_J": ramulator_energy_J / completed_bytes if completed_bytes else None,
             "latency_median_ns": None, "latency_p95_ns": None,
-            "edp_J_s": energy_J * duration if mode == "fixed-work" else None,
+            "edp_J_s": ramulator_energy_J * ramulator_duration if mode == "fixed-work" else None,
             "epoch_stats": epoch_stats,
         }
         if legacy is None:
@@ -470,9 +478,10 @@ def run_simulation(
             )
         else:
             manifest["legacy_power_config"] = legacy
-        for label, quantile in (("latency_median_ns", 50), ("latency_p95_ns", 95)):
-            ticks = percentile_ticks(latency_hist, quantile)
-            manifest[label] = ticks * seconds_per_tick * 1e9 if ticks is not None else None
+        if lat_summary is not None:
+            for label, key in (("latency_median_ns", "p50_ticks"), ("latency_p95_ns", "p95_ticks")):
+                ticks = lat_summary[key]
+                manifest[label] = ticks * seconds_per_tick * 1e9 if ticks is not None else None
         sidecar = output.with_suffix(".manifest.json")
         staged_sidecar = Path(temp) / sidecar.name
         write_json(staged_sidecar, manifest)
@@ -491,6 +500,8 @@ def add_workload_arguments(parser):
     parser.add_argument("--channels", type=int, help="Number of instantiated HBM channels")
     parser.add_argument("--request-limit", type=int, help="Use at most this many requests per trace")
     parser.add_argument("--arrival-interval", type=int, help="Offered ticks between requests")
+    parser.add_argument("--thermal-scale", type=float,
+                        help="Thermal-to-DRAM time-scale multiplier (>= 1) for multirate steady-state studies")
     parser.add_argument("--hotspot-temp", type=float, help="Initial temperature in layer 0, quadrant 0")
     parser.add_argument("--adaptive-refresh", action="store_true", default=None)
     parser.add_argument("--temperature-scheduler", action=argparse.BooleanOptionalAction, default=None)
@@ -504,6 +515,7 @@ def workload_overrides(args):
     candidates = {
         "simulation": {"mode": args.mode, "channels": args.channels, "request_limit": args.request_limit,
                        "arrival_interval_ticks": args.arrival_interval,
+                       "thermal_scale": args.thermal_scale,
                        "record_latency": args.record_latency},
         "thermal": {"initial_hotspot_C": args.hotspot_temp},
         "policy": {"temperature_refresh": args.adaptive_refresh,

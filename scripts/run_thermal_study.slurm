@@ -21,8 +21,9 @@ seed=${TRACE_SEED:-1}
 export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
 
 trace_count=100000
-sustained_epochs=2000
+sustained_epochs=500
 sustained_ticks=400000
+sustained_thermal_scale=500
 fixed_requests=50000
 fixed_epochs=500
 fixed_ticks=250000
@@ -33,6 +34,7 @@ case "${1:-}" in
         trace_count=250
         sustained_epochs=2
         sustained_ticks=1000
+        sustained_thermal_scale=1
         fixed_requests=100
         fixed_epochs=20
         fixed_ticks=1000
@@ -41,6 +43,7 @@ case "${1:-}" in
         trace_count=10000
         sustained_epochs=10
         sustained_ticks=50000
+        sustained_thermal_scale=1
         fixed_requests=2000
         fixed_epochs=20
         fixed_ticks=50000
@@ -58,7 +61,8 @@ common=(--jobs "$workers" --hotspot-temp 78 "${power_args[@]}" --traces "${trace
 
 # Matched physical duration for temperature and sustained-bandwidth comparisons.
 "$python_bin" -u scripts/run_ablation.py "${common[@]}" --mode sustained \
-    --epochs "$sustained_epochs" --epoch-cycles "$sustained_ticks" --output "$output/sustained.csv"
+    --epochs "$sustained_epochs" --epoch-cycles "$sustained_ticks" \
+    --thermal-scale "$sustained_thermal_scale" --output "$output/sustained.csv"
 "$python_bin" -u scripts/plot_results.py "$output/sustained.csv" --output-dir "$output/sustained"
 
 # Matched completed work for tail latency, energy per byte, and EDP.
